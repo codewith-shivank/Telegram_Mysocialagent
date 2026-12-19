@@ -1,0 +1,6 @@
+**
+!*.py
+check_test_*.py
+!requirements-telegram.txt
+!portal.html
+

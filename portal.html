@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MySocialAgent · Membership</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;background:#09151c;color:#f5f8fa;font:16px/1.55 system-ui;max-width:980px;padding:4vw}header{display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid #34505c;padding-bottom:20px}b,summary{color:#73e4be}h1{font:500 clamp(32px,5vw,56px)/1.1 Georgia;margin:50px 0 18px}input,button{font:inherit;padding:12px;border:1px solid #3c5962;border-radius:9px;margin:6px 0;color:inherit;background:#142831}button{background:#73e4be;color:#102127;font-weight:650;cursor:pointer}button:hover{background:white}#plans{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin:22px 0}article{border:1px solid #34505c;border-radius:14px;padding:22px;background:#10212b}article button{width:100%}p,pre{color:#c1d4dd}pre{white-space:pre-wrap;font:inherit}details{margin:30px 0}summary{cursor:pointer}#status{color:#ffcf92}input{max-width:100%}
+</style>
+<header><strong>◈ &nbsp; MySocialAgent</strong><b>ENVIRONMENT · WEB</b></header>
+<main><h1 id="title">Your membership</h1>
+<form id="login"><p>Request a one-time code with /webcode in your private bot chat.</p>
+<label>Sign-in code<br><input required type="password" autocomplete="one-time-code" id="code"></label> <button>Sign in</button></form>
+<section id="workspace" hidden>
+<p>Manage fixed-term access. No automatic renewal. Upgrading starts Premium immediately while Pro time continues to run. Downgrades start after existing terms.</p>
+<label><input id="agree" type="checkbox"> I accept the terms and refund policy below.</label>
+<div id="plans"></div>
+<h2>Web orders</h2><div id="orders"></div>
+<button id="refresh">Refresh</button> <button id="out">Sign out</button>
+</section>
+<p id="status" role="status"></p>
+<details><summary>Terms, privacy and refunds</summary><pre>POLICIES</pre></details></main>
+
+<script nonce="NONCE">
+const el=id=>document.getElementById(id), say=t=>el('status').textContent=t
+async function api(path,data={}){
+ const response=await fetch('/'+path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)})
+ const result=await response.json()
+ if(!response.ok)throw Error(result.error||'Please try again.')
+ return result
+}
+function append(parent,tag,t){const n=document.createElement(tag);n.textContent=t;parent.append(n);return n}
+async function refresh(){
+ const a=await api('account')
+ el('login').hidden=true;el('workspace').hidden=false;el('title').textContent='Current plan · '+a.tier
+ el('plans').replaceChildren();el('orders').replaceChildren()
+ for(const p of a.plans){
+  const card=append(el('plans'),'article','')
+  append(card,'h2',p.tier)
+  append(card,'p',p.targets+' manual targets · '+p.cases+' cases · '+p.mib+' MiB')
+  if(p.tier==='Basic')append(card,'b','Free at expiry')
+  else for(const d of [30,365])append(card,'button','₹'+p['inr'+d]+' / '+d+' days').onclick=()=>buy(p.tier,d)
+ }
+ if(!a.orders.length)append(el('orders'),'p','No web orders yet.')
+ for(const r of a.orders)append(el('orders'),'p',r.ref+' · '+r.tier+' · ₹'+r.amount/100+' · '+r.status)
+}
+async function buy(tier,days){
+ try{
+  if(!el('agree').checked)return say('Read and accept the terms below first.')
+  if(!window.Razorpay)await new Promise((resolve,reject)=>{
+   const s=document.createElement('script')
+   s.src='https://checkout.razorpay.com/v1/checkout.js'
+   s.onload=resolve;s.onerror=()=>reject(Error('Checkout unavailable. Retry later.'))
+   document.head.append(s)
+  })
+  say('Creating order…')
+  const {ref,...options}=await api('checkout',{tier,days,agree:true})
+  options.handler=async data=>{
+   try{say('Checking payment…');const result=await api('confirmation',{ref,...data});say('Order '+ref+' · '+result.status);await refresh()}
+   catch(e){say('Check your receipts before retrying. Order '+ref)}
+  }
+  options.modal={ondismiss:()=>say('Checkout closed. Check web orders for status.')}
+  const checkout=new Razorpay(options)
+  checkout.on('payment.failed',()=>say('Payment failed. Check web orders before retrying.'))
+  checkout.open()
+ }catch(e){say(e.message)}
+}
+el('login').onsubmit=async e=>{e.preventDefault();try{await api('login',{code:el('code').value.trim()});el('code').value='';say('');await refresh()}catch(e){say(e.message)}}
+el('refresh').onclick=()=>refresh().catch(e=>say(e.message))
+el('out').onclick=()=>api('logout').finally(()=>location.reload())
+refresh().catch(()=>{})
+</script></html>

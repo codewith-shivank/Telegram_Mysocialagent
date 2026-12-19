@@ -34,6 +34,7 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
         self.store = Store(self.db, root / "files")
         self.ui = Interface(self.store, 42, UTC)
         self.msg = NS(
+            reply_photo=AsyncMock(),
             reply_text=AsyncMock(),
             reply_document=AsyncMock(),
             text=None,
@@ -59,12 +60,87 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
             NS(
                 answer=AsyncMock(),
                 edit_message_text=AsyncMock(),
+                edit_message_caption=AsyncMock(),
+                edit_message_media=AsyncMock(),
+                edit_message_reply_markup=AsyncMock(),
                 data=self.ctx.user_data.get("stamp", "") + "|" + value,
             )
             if callback
             else None
         )
         await self.ui.handle(self.u, self.ctx)
+
+    async def test_northstar_monitor_commands_and_direct_target_actions(self):
+        await self.send("/start")
+        panel = self.msg.reply_photo.await_args.kwargs["caption"]
+        self.assertIn("Welcome to your Monitor Panel", panel)
+        self.assertIn("DATABASE", panel)
+
+        await self.send("/cmd")
+        commands = self.msg.reply_photo.await_args.kwargs["caption"]
+        self.assertIn("/recover env", commands)
+        self.assertIn("/logs", commands)
+
+        await self.send("/add @example ACTIVE")
+        self.assertEqual(
+            self.store.conn.execute(
+                "SELECT status FROM monitors WHERE username='example'"
+            ).fetchone()[0],
+            "ACTIVE",
+        )
+
+        await self.send("/remove @example")
+        self.assertIsNone(
+            self.store.conn.execute(
+                "SELECT username FROM monitors WHERE username='example'"
+            ).fetchone()
+        )
+
+        await self.send("/logs")
+        logs = self.msg.reply_photo.await_args.kwargs["caption"]
+        self.assertIn("RECENT EVENTS", logs)
+        self.assertIn("Database OK", logs)
+
+    async def test_plain_text_card_navigation_and_escaping(self):
+        self.u.effective_user.full_name = "A <b> & B"
+        self.store.observe("sample", "UNAVAILABLE")
+        for phrase in ("नमस्ते", "hello", "/unknown", "/start"):
+            await self.send(phrase)
+            photo = self.msg.reply_photo.await_args
+            self.assertTrue(photo.args[0].startswith(b"\xff\xd8"))
+            self.assertEqual(photo.kwargs["parse_mode"], "HTML")
+            self.assertIn("A &lt;b&gt; &amp; B", photo.kwargs["caption"])
+            self.assertIn("Down: 1", photo.kwargs["caption"])
+            self.assertLessEqual(len(photo.kwargs["caption"]), 1024)
+        self.assertEqual(self.msg.reply_photo.await_count, 4)
+        self.msg.photo = [object()]
+        await self.send("settings", True)
+        self.u.callback_query.edit_message_caption.assert_awaited_once()
+        for action in ("cmd", "cfg:toggle:add", "home", "extras", "logs", "recover", "home"):
+            await self.send(action, True)
+            query = self.u.callback_query
+            if action == "extras":
+                query.edit_message_caption.assert_awaited_once()
+            else:
+                media = query.edit_message_media.await_args.args[0]
+                self.assertEqual(media.parse_mode, "HTML")
+                self.assertLessEqual(len(media.caption), 1024)
+        self.msg.reply_text.assert_not_awaited()
+
+    async def test_card_fallback_and_form_input(self):
+        with patch("northstar_panels.Card.render", side_effect=OSError):
+            await self.send("hello")
+        self.assertIn("NORTHSTAR / SOCIAL MONITOR", self.msg.reply_text.await_args.args[0])
+        await self.send("observe", True)
+        await self.send("@sample")
+        self.assertIn("Unknown: 1", self.msg.reply_photo.await_args.kwargs["caption"])
+        await self.send("/newcase")
+        await self.send("My case")
+        self.assertEqual(self.ctx.user_data["values"], ["My case"])
+        await self.send("/cmd")
+        await self.send("नमस्ते")
+        self.assertNotIn("mode", self.ctx.user_data)
+        self.assertIn("Monitor Panel", self.msg.reply_photo.await_args.kwargs["caption"])
 
     async def test_private_access_and_rejected_callbacks(self):
         self.assertTrue(authorized(self.u, 42))
@@ -160,7 +236,7 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
     async def test_rate_limit(self):
         for _ in range(21):
             await self.send("/menu")
-        self.assertEqual(self.msg.reply_text.await_count, 20)
+        self.assertEqual(self.msg.reply_photo.await_count, 20)
 
     def test_bad_config_redacted(self):
         with patch.dict(
@@ -414,12 +490,13 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
         for _, action in HOME:
             self.ui.recent.clear()
             await self.send("/menu")
-            markup = self.msg.reply_text.await_args.kwargs["reply_markup"]
+            markup = self.msg.reply_photo.await_args.kwargs["reply_markup"]
             self.assertEqual(
-                [len(row) for row in markup.inline_keyboard], [2, 2, 2, 2, 1, 1]
+                [len(row) for row in markup.inline_keyboard], [2, 2, 2, 2, 2, 2]
             )
             await self.send(action, True)
-            self.assertTrue(self.u.callback_query.edit_message_text.await_count, action)
+            q = self.u.callback_query
+            self.assertEqual(q.edit_message_text.await_count + q.edit_message_media.await_count, 1, action)
         await self.send("settings", True)
         await self.send("backupdb", True)
         data = self.msg.reply_document.await_args.args[0]
@@ -631,6 +708,42 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
             12,
         )
 
+    async def test_facebook_login_pins_instagram_account(self):
+        import httpx
+        from instagram_monitor import InstagramMonitor
+
+        def respond(request):
+            self.assertEqual(request.url.host, "graph.facebook.com")
+            self.assertEqual(request.url.path, "/v24.0/1234")
+            self.assertEqual(request.headers["authorization"], "Bearer sample-token")
+            self.assertNotIn("sample-token", str(request.url))
+            return httpx.Response(200, json={"id": "1234", "username": "demo"})
+
+        with patch.dict(os.environ, {
+            "INSTAGRAM_MONITOR_ENABLED": "true", "INSTAGRAM_FACEBOOK_IG_ID": "1234",
+            "INSTAGRAM_API_VERSION": "v24.0", "INSTAGRAM_ACCESS_TOKEN": "sample-token",
+        }):
+            self.ui.instagram = InstagramMonitor.from_env(self.store)
+        self.ui.instagram.transport = httpx.MockTransport(respond)
+        self.assertEqual((await self.ui.instagram.check())[0], "OK")
+        await self.send("/status")
+        self.assertIn("Instagram: OK", self.msg.reply_text.await_args.args[0])
+
+    async def test_wrong_instagram_account_is_not_saved(self):
+        import httpx
+        from instagram_monitor import InstagramMonitor
+
+        with self.assertRaises(ValueError):
+            InstagramMonitor(self.store, facebook_ig_id="../me")
+        api = InstagramMonitor(
+            self.store, "sample", True, facebook_ig_id="1234",
+            transport=httpx.MockTransport(lambda request: httpx.Response(
+                200, json={"id": "5678", "username": "other"}
+            )),
+        )
+        self.assertEqual((await api.check())[0], "UNKNOWN")
+        self.assertEqual(self.store.conn.execute("SELECT count(*) FROM instagram_snapshots").fetchone()[0], 0)
+
     async def test_instagram_disabled_and_unauthorized_controls(self):
         from instagram_monitor import InstagramMonitor
 
@@ -729,7 +842,7 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
             self.u.effective_chat.id = 43
             self.msg.text = "/start group"
             await router.handle(self.u, self.ctx)
-            self.assertIn("INSTA MONITOR", self.msg.reply_text.await_args.args[0])
+            self.assertIn("PRIVATE USER", self.msg.reply_photo.await_args.kwargs["caption"])
             new_ui = router.user_interface(43)
             self.assertEqual(
                 new_ui.store.conn.execute("SELECT count(*) FROM cases").fetchone()[0], 0

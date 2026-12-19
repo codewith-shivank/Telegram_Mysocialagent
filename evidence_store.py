@@ -11,6 +11,8 @@ from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from uuid import uuid4
 
+from watches import migrate_workspace
+
 FIELDS = (
     "Case title",
     "Original platform",
@@ -155,6 +157,7 @@ class Store:
                 CREATE TABLE instagram_check_state(id INTEGER PRIMARY KEY CHECK(id=1), next_due TEXT, failures INTEGER NOT NULL DEFAULT 0, last_result TEXT, last_checked TEXT);
                 INSERT INTO instagram_check_state(id) VALUES(1);
                 PRAGMA user_version=4; COMMIT;""")
+        migrate_workspace(c)
 
     def save(self, fields, cid=None):
         if len(fields) != len(FIELDS):
@@ -162,14 +165,13 @@ class Store:
         for i, v in enumerate(fields):
             validate(i, v)
         pair = normalized(fields[2]), normalized(fields[4])
+        pair_identity = tuple(map(identity, pair))
         with self.conn as c:
             # Read legacy v1 URL keys too; no destructive migration is needed.
             for old_id, original, copy in c.execute(
                 "SELECT id,original,copy FROM cases"
             ):
-                if old_id != cid and (identity(original), identity(copy)) == tuple(
-                    map(identity, pair)
-                ):
+                if old_id != cid and (identity(original), identity(copy)) == pair_identity:
                     return old_id, False
             if cid:
                 self.fields(cid)
@@ -258,14 +260,14 @@ class Store:
         term = term.strip().casefold()
         if not term or len(term) > 200:
             raise ValueError("Enter a search term up to 200 characters.")
-        return [
-            (cid, fields[0])
-            for cid, raw in self.conn.execute(
-                "SELECT id,fields FROM cases ORDER BY rowid DESC"
-            )
-            if term in (cid + " " + raw).casefold()
-            for fields in [json.loads(raw)]
-        ][:20]
+        results = []
+        for cid, raw in self.conn.execute("SELECT id,fields FROM cases ORDER BY rowid DESC"):
+            fields = json.loads(raw)
+            if term in " ".join([cid, *fields]).casefold():
+                results.append((cid, fields[0]))
+                if len(results) == 20:
+                    break
+        return results
 
     def delete_record(self, cid):
         self.fields(cid)
@@ -294,7 +296,7 @@ class Store:
                     raise ValueError("Invalid stored path")
                 root = (self.root / cid).resolve()
                 file = (root / path).resolve()
-                if not file.is_relative_to(root) or not file.is_file():
+                if root.parent != self.root.resolve() or not file.is_relative_to(root) or not file.is_file() or file.stat().st_size != size:
                     raise ValueError("Evidence unavailable")
                 data = file.read_bytes()
                 if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
@@ -357,6 +359,8 @@ class Store:
             raise ValueError("Use JPG, PNG, PDF, MP4 or UTF-8 TXT, up to 10 MiB.")
         eid = uuid4().hex
         dest = self.root / cid / (eid + ext)
+        if not re.fullmatch(r'[0-9a-f]{32}', cid) or dest.parent.resolve().parent != self.root.resolve():
+            raise ValueError('Invalid evidence folder')
         dest.parent.mkdir(parents=True, exist_ok=True)
         with dest.open("xb") as f:
             try:

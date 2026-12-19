@@ -1,3 +1,3 @@
 Set-Location $PSScriptRoot
-& .\.venv-telegram\Scripts\python.exe -m unittest -v test_telegram_evidence
+& .\.venv-telegram\Scripts\python.exe -B -m unittest discover -s tests -v
 exit $LASTEXITCODE

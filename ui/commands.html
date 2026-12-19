@@ -1,0 +1,331 @@
+<!DOCTYPE html><html lang="en" class="dark"><head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Bot Command Configuration — Northstar Monitor</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config">/** @type {import('tailwindcss').Config} */
+globalThis.tailwind = globalThis.tailwind || {};
+globalThis.tailwind.config = {
+  darkMode: 'class',
+  theme: {
+    extend: {
+      colors: {
+        'telegram-bg': '#0E1621',
+        'telegram-bubble': '#17212B',
+        'telegram-outgoing': '#2B5278',
+        'telegram-button': '#232E3C',
+        'telegram-button-hover': '#2B3948',
+        'card-obsidian': '#0B0F14',
+        'card-border': '#242C37',
+        'status-live': '#22C55E',
+        'status-unknown': '#F59E0B',
+        'status-down': '#EF4444',
+        'light-primary': '#0E3B60',
+        'light-on-primary': '#FFFFFF',
+        'light-primary-container': '#2B5278',
+        'light-on-primary-container': '#A0C5F1',
+        'light-secondary': '#526070',
+        'light-on-secondary': '#FFFFFF',
+        'light-secondary-container': '#D6E4F8',
+        'light-on-secondary-container': '#586676',
+        'light-tertiary': '#4D3400',
+        'light-on-tertiary': '#FFFFFF',
+        'light-error': '#BA1A1A',
+        'light-on-error': '#FFFFFF',
+        'light-background': '#F9F9FC',
+        'light-on-background': '#1A1C1E',
+        'light-surface': '#F9F9FC',
+        'light-surface-container-low': '#F4F3F7',
+        'light-surface-container': '#EEEDF1',
+        'light-surface-container-high': '#E8E8EB',
+        'light-on-surface': '#1A1C1E',
+        'light-on-surface-variant': '#42474E',
+        'light-outline': '#73777F',
+        'light-outline-variant': '#C2C7CF',
+        'dark-primary': '#A4CAF6',
+        'dark-on-primary': '#003257',
+        'dark-primary-container': '#2B5278',
+        'dark-on-primary-container': '#A0C5F1',
+        'dark-secondary': '#BAC8DB',
+        'dark-on-secondary': '#243141',
+        'dark-secondary-container': '#3D4A5A',
+        'dark-on-secondary-container': '#ACBACD',
+        'dark-tertiary': '#ECC077',
+        'dark-on-tertiary': '#422C00',
+        'dark-error': '#FFB4AB',
+        'dark-on-error': '#690005',
+        'dark-background': '#0E1621',
+        'dark-on-background': '#E2E2E6',
+        'dark-surface': '#17212B',
+        'dark-surface-container-low': '#0B0F14',
+        'dark-surface-container': '#1E2833',
+        'dark-surface-container-high': '#232E3C',
+        'dark-on-surface': '#E2E2E6',
+        'dark-on-surface-variant': '#9FACBF',
+        'dark-outline': '#73777F',
+        'dark-outline-variant': '#242C37',
+      },
+      borderRadius: {
+        'sm': '4px',
+        'DEFAULT': '6px',
+        'md': '12px',
+        'lg': '16px',
+        'full': '9999px',
+      },
+      spacing: {
+        'gutter-xs': '4px',
+        'gutter-sm': '8px',
+        'gutter-md': '12px',
+        'gutter-lg': '16px',
+        'gutter-xl': '24px',
+        'page-margin': '12px',
+      },
+      fontFamily: {
+        'headline': ['"Space Grotesk"', 'sans-serif'],
+        'title': ['"Space Grotesk"', 'sans-serif'],
+        'body': ['"Geist"', 'sans-serif'],
+        'label': ['"Geist"', 'sans-serif'],
+        'mono': ['"Geist Mono"', 'monospace'],
+      },
+      fontSize: {
+        'headline-lg': ['32px', { lineHeight: '38px', letterSpacing: '-0.5px', fontWeight: '700' }],
+        'headline-lg-mobile': ['22px', { lineHeight: '28px', letterSpacing: '-0.25px', fontWeight: '700' }],
+        'title-md': ['16px', { lineHeight: '22px', letterSpacing: '0px', fontWeight: '600' }],
+        'body-md': ['14px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '400' }],
+        'label-lg': ['13px', { lineHeight: '18px', letterSpacing: '0px', fontWeight: '500' }],
+        'label-sm': ['11px', { lineHeight: '14px', letterSpacing: '0.4px', fontWeight: '500' }],
+        'mono-md': ['13px', { lineHeight: '18px', letterSpacing: '0px', fontWeight: '600' }],
+      },
+      transitionDuration: {
+        'state-change': '100ms',
+        'surface-enter': '180ms',
+      },
+      transitionDelay: {
+        'state-change': '0ms',
+        'surface-enter': '0ms',
+      },
+      transitionTimingFunction: {
+        'state-change': 'ease-out',
+        'surface-enter': 'cubic-bezier(0.2, 0, 0, 1)',
+      },
+    },
+  },
+};
+if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
+</script>
+  <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@600;700&amp;family=Geist:wght@400;500;600&amp;family=Geist+Mono:wght@500;600&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>.material-symbols-outlined, .material-symbols-rounded, .material-symbols-sharp, .material-icons { display: inline-block; width: 1em; height: 1em; line-height: 1 !important; box-sizing: content-box; overflow: hidden; white-space: nowrap; direction: ltr; vertical-align: middle; } [hidden] { display: none !important; }</style>
+<style>[hidden]{display:none!important}button:focus-visible,input:focus-visible{outline:2px solid #a4caf6;outline-offset:3px}body{min-height:100vh!important}main{max-width:100%!important}button{min-height:34px}</style></head>
+<body data-panel="commands" class="bg-telegram-bg text-dark-on-surface font-body min-h-screen antialiased" data-stitch-vh="min-h-screen===min-h-screen">
+  <main class="min-h-screen w-full max-w-md mx-auto px-page-margin py-gutter-md flex flex-col gap-gutter-sm" data-stitch-vh="min-h-screen===min-h-screen">
+
+    <!-- User /cmd outgoing bubble -->
+    <div class="flex justify-end">
+      <div class="bg-telegram-outgoing text-dark-on-surface rounded-md rounded-br-sm px-gutter-md py-gutter-sm inline-flex items-end gap-gutter-sm">
+        <span data-design-text-token="body-md" class="font-body text-body-md">/cmd</span>
+        <span class="inline-flex items-center gap-gutter-xs text-dark-primary">
+          <span data-design-text-token="label-sm" class="font-mono text-label-sm tabular-nums text-dark-on-primary-container">00:36</span>
+          <span class="material-symbols-outlined text-label-lg text-dark-primary" aria-hidden="true">done_all</span>
+        </span>
+      </div>
+    </div>
+
+    <!-- Bot configuration response -->
+    <section class="flex flex-col gap-gutter-xs" aria-label="Bot Command Configuration">
+      <article data-component-id="card-action" data-component-type="card" data-component-variant="action" class="rounded-md rounded-bl-sm bg-telegram-bubble p-gutter-sm flex flex-col gap-gutter-md">
+        <!-- Header Card -->
+        <article data-component-id="card-elevated" data-component-type="card" data-component-variant="elevated" class="rounded-md bg-card-obsidian border border-card-border p-gutter-md flex flex-col gap-gutter-sm">
+          <header class="flex items-center justify-between gap-gutter-sm">
+            <span data-design-text-token="label-sm" class="font-mono text-label-sm uppercase tracking-wider text-dark-on-surface-variant">NORTHSTAR / COMMAND ROUTER</span>
+            <span data-component-id="badge-numeric" data-component-type="badge" data-component-variant="numeric" role="status" class="inline-flex items-center justify-center px-gutter-sm py-gutter-xs rounded-full bg-telegram-button border border-card-border text-status-live">
+              <span data-design-text-token="label-sm" class="font-mono text-label-sm uppercase">ACTIVE</span>
+            </span>
+          </header>
+
+          <div class="flex items-center justify-between gap-gutter-md">
+            <div class="flex flex-col gap-gutter-xs">
+              <h1 data-design-text-token="title-md" class="font-headline text-title-md text-dark-on-surface">Bot Command Configuration</h1>
+              <p data-design-text-token="label-sm" class="font-mono text-label-sm text-dark-on-surface-variant tabular-nums">BOT_TOKEN · 7841••••K9Q · POLLING</p>
+            </div>
+            <span class="w-10 h-10 rounded-full bg-telegram-button border border-card-border flex items-center justify-center shrink-0">
+              <span class="material-symbols-outlined text-title-md text-dark-primary" aria-hidden="true">terminal</span>
+            </span>
+          </div>
+        </article>
+
+        <!-- Command Registry Section -->
+        <div class="px-gutter-xs flex flex-col gap-gutter-sm">
+          <div class="flex items-center justify-between gap-gutter-sm">
+            <span data-design-text-token="label-sm" class="font-mono text-label-sm text-dark-on-surface-variant">─── COMMANDS ───</span>
+            <span id="enabled-count" data-design-text-token="label-sm" class="font-mono text-label-sm text-dark-primary tabular-nums">6 / 6 ENABLED</span>
+          </div>
+
+          <div id="command-list" class="flex flex-col gap-gutter-xs">
+            <!-- /start -->
+            <label class="flex items-center justify-between gap-gutter-sm rounded bg-card-obsidian border border-card-border px-gutter-md py-gutter-sm cursor-pointer">
+              <div class="flex flex-col gap-gutter-xs min-w-0">
+                <span data-design-text-token="mono-md" class="font-mono text-mono-md text-dark-primary">/start</span>
+                <span data-design-text-token="label-sm" class="font-mono text-label-sm text-dark-on-surface-variant">Open Monitor Panel &amp; status card</span>
+              </div>
+              <input type="checkbox" checked data-cmd="start" data-desc="Open Monitor Panel" onchange="updateCommands()" class="rounded bg-telegram-button border-card-border text-dark-primary focus:ring-dark-primary">
+            </label>
+
+            <!-- /add -->
+            <label class="flex items-center justify-between gap-gutter-sm rounded bg-card-obsidian border border-card-border px-gutter-md py-gutter-sm cursor-pointer">
+              <div class="flex flex-col gap-gutter-xs min-w-0">
+                <span data-design-text-token="mono-md" class="font-mono text-mono-md text-dark-primary">/add</span>
+                <span data-design-text-token="label-sm" class="font-mono text-label-sm text-dark-on-surface-variant">Add social handle to watchlist</span>
+              </div>
+              <input type="checkbox" checked data-cmd="add" data-desc="Add target to watchlist" onchange="updateCommands()" class="rounded bg-telegram-button border-card-border text-dark-primary focus:ring-dark-primary">
+            </label>
+
+            <!-- /list -->
+            <label class="flex items-center justify-between gap-gutter-sm rounded bg-card-obsidian border border-card-border px-gutter-md py-gutter-sm cursor-pointer">
+              <div class="flex flex-col gap-gutter-xs min-w-0">
+                <span data-design-text-token="mono-md" class="font-mono text-mono-md text-dark-primary">/list</span>
+                <span data-design-text-token="label-sm" class="font-mono text-label-sm text-dark-on-surface-variant">View monitored targets &amp; status</span>
+              </div>
+              <input type="checkbox" checked data-cmd="list" data-desc="View monitored targets" onchange="updateCommands()" class="rounded bg-telegram-button border-card-border text-dark-primary focus:ring-dark-primary">
+            </label>
+
+            <!-- /remove -->
+            <label class="flex items-center justify-between gap-gutter-sm rounded bg-card-obsidian border border-card-border px-gutter-md py-gutter-sm cursor-pointer">
+              <div class="flex flex-col gap-gutter-xs min-w-0">
+                <span data-design-text-token="mono-md" class="font-mono text-mono-md text-dark-primary">/remove</span>
+                <span data-design-text-token="label-sm" class="font-mono text-label-sm text-dark-on-surface-variant">Remove a target from watchlist</span>
+              </div>
+              <input type="checkbox" checked data-cmd="remove" data-desc="Remove target from watchlist" onchange="updateCommands()" class="rounded bg-telegram-button border-card-border text-dark-primary focus:ring-dark-primary">
+            </label>
+
+            <!-- /status -->
+            <label class="flex items-center justify-between gap-gutter-sm rounded bg-card-obsidian border border-card-border px-gutter-md py-gutter-sm cursor-pointer">
+              <div class="flex flex-col gap-gutter-xs min-w-0">
+                <span data-design-text-token="mono-md" class="font-mono text-mono-md text-dark-primary">/status</span>
+                <span data-design-text-token="label-sm" class="font-mono text-label-sm text-dark-on-surface-variant">Check system latency &amp; uptime</span>
+              </div>
+              <input type="checkbox" checked data-cmd="status" data-desc="Check system latency" onchange="updateCommands()" class="rounded bg-telegram-button border-card-border text-dark-primary focus:ring-dark-primary">
+            </label>
+
+            <!-- /cmd -->
+            <label class="flex items-center justify-between gap-gutter-sm rounded bg-card-obsidian border border-card-border px-gutter-md py-gutter-sm cursor-pointer">
+              <div class="flex flex-col gap-gutter-xs min-w-0">
+                <span data-design-text-token="mono-md" class="font-mono text-mono-md text-dark-primary">/cmd</span>
+                <span data-design-text-token="label-sm" class="font-mono text-label-sm text-dark-on-surface-variant">Show all bot commands</span>
+              </div>
+              <input type="checkbox" checked data-cmd="cmd" data-desc="Show all bot commands" onchange="updateCommands()" class="rounded bg-telegram-button border-card-border text-dark-primary focus:ring-dark-primary">
+            </label>
+          </div>
+        </div>
+
+        <!-- Runtime & Interval Settings -->
+        <div class="px-gutter-xs flex flex-col gap-gutter-sm">
+          <span data-design-text-token="label-sm" class="font-mono text-label-sm text-dark-on-surface-variant">─── POLLING INTERVAL ───</span>
+          <div class="grid grid-cols-3 gap-gutter-xs" role="group" aria-label="Polling interval">
+            <button type="button" onclick="setIntervalOpt(this, &#39;15s&#39;)" class="interval-btn rounded px-gutter-sm py-gutter-xs bg-card-obsidian border border-card-border text-dark-on-surface-variant hover:bg-telegram-button-hover transition-colors duration-state-change">
+              <span data-design-text-token="label-sm" class="font-mono text-label-sm">15s</span>
+            </button>
+            <button type="button" onclick="setIntervalOpt(this, &#39;30s&#39;)" class="interval-btn rounded px-gutter-sm py-gutter-xs bg-telegram-outgoing border border-dark-primary text-dark-on-surface transition-colors duration-state-change">
+              <span data-design-text-token="label-sm" class="font-mono text-label-sm">30s</span>
+            </button>
+            <button type="button" onclick="setIntervalOpt(this, &#39;60s&#39;)" class="interval-btn rounded px-gutter-sm py-gutter-xs bg-card-obsidian border border-card-border text-dark-on-surface-variant hover:bg-telegram-button-hover transition-colors duration-state-change">
+              <span data-design-text-token="label-sm" class="font-mono text-label-sm">60s</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- BotFather /setcommands Output -->
+        <div class="px-gutter-xs flex flex-col gap-gutter-xs">
+          <span data-design-text-token="label-sm" class="font-mono text-label-sm text-dark-on-surface-variant">─── BOTFATHER /SETCOMMANDS ───</span>
+          <pre id="botfather-preview" class="rounded bg-card-obsidian border border-card-border p-gutter-sm font-mono text-label-sm text-dark-on-surface-variant whitespace-pre-wrap leading-relaxed">start - Open Monitor Panel
+add - Add target to watchlist
+list - View monitored targets
+remove - Remove target from watchlist
+status - Check system latency
+cmd - Show all bot commands</pre>
+        </div>
+
+        <!-- Status Toast -->
+        <div id="config-toast" hidden class="mx-gutter-xs rounded bg-telegram-outgoing px-gutter-md py-gutter-xs flex items-center gap-gutter-sm text-dark-on-surface">
+          <span class="material-symbols-outlined text-label-lg text-status-live" aria-hidden="true">check_circle</span>
+          <span id="toast-text" data-design-text-token="label-sm" class="font-mono text-label-sm">Configuration saved</span>
+        </div>
+
+        <!-- Footer -->
+        <footer class="px-gutter-xs flex items-center justify-between gap-gutter-sm pt-gutter-xs">
+          <span data-design-text-token="body-md" class="font-body text-body-md text-dark-on-surface-variant">
+            <span class="text-dark-primary font-mono">/start</span> — return to Monitor Panel
+          </span>
+          <span data-design-text-token="label-sm" class="font-mono text-label-sm text-dark-on-surface-variant tabular-nums">00:36</span>
+        </footer>
+      </article>
+
+      <!-- Inline Keyboard Actions -->
+      <nav aria-label="Configuration actions" class="grid grid-cols-2 gap-gutter-xs">
+        <button data-component-id="button-primary" data-component-type="button" data-component-variant="primary" type="button" onclick="showToast(&#39;Bot command router updated&#39;)" class="inline-flex items-center justify-center gap-gutter-sm px-gutter-md py-gutter-sm rounded bg-telegram-button hover:bg-telegram-button-hover text-dark-on-surface transition-colors duration-state-change ease-state-change">
+          <span class="material-symbols-outlined text-label-lg text-status-live" aria-hidden="true">save</span>
+          <span data-design-text-token="label-lg" class="font-label text-label-lg">Save Changes</span>
+        </button>
+
+        <button data-component-id="button-primary" data-component-type="button" data-component-variant="primary" type="button" onclick="copyBotFather()" class="inline-flex items-center justify-center gap-gutter-sm px-gutter-md py-gutter-sm rounded bg-telegram-button hover:bg-telegram-button-hover text-dark-on-surface transition-colors duration-state-change ease-state-change">
+          <span class="material-symbols-outlined text-label-lg text-dark-primary" aria-hidden="true">content_copy</span>
+          <span data-design-text-token="label-lg" class="font-label text-label-lg">Copy Payload</span>
+        </button>
+
+        <button data-component-id="button-primary" data-component-type="button" data-component-variant="primary" type="button" onclick="resetDefaults()" class="inline-flex items-center justify-center gap-gutter-sm px-gutter-md py-gutter-sm rounded bg-telegram-button hover:bg-telegram-button-hover text-dark-on-surface transition-colors duration-state-change ease-state-change">
+          <span class="material-symbols-outlined text-label-lg text-dark-on-surface-variant" aria-hidden="true">restart_alt</span>
+          <span data-design-text-token="label-lg" class="font-label text-label-lg">Reset Defaults</span>
+        </button>
+
+        <button data-component-id="button-primary" data-component-type="button" data-component-variant="primary" type="button" onclick="showToast(&#39;Returning to /start Monitor Panel&#39;)" class="inline-flex items-center justify-center gap-gutter-sm px-gutter-md py-gutter-sm rounded bg-telegram-button hover:bg-telegram-button-hover text-dark-on-surface transition-colors duration-state-change ease-state-change">
+          <span class="material-symbols-outlined text-label-lg text-dark-on-surface-variant" aria-hidden="true">arrow_back</span>
+          <span data-design-text-token="label-lg" class="font-label text-label-lg">Back to Panel</span>
+        </button>
+      </nav>
+    </section>
+
+  </main>
+
+  <script>
+    function updateCommands() {
+      const checks = Array.from(document.querySelectorAll('#command-list input[type="checkbox"]'));
+      const active = checks.filter(c => c.checked);
+      document.getElementById('enabled-count').textContent = active.length + ' / ' + checks.length + ' ENABLED';
+      document.getElementById('botfather-preview').textContent = active.length
+        ? active.map(c => c.dataset.cmd + ' - ' + c.dataset.desc).join('\n')
+        : '# No commands enabled';
+    }
+
+    function setIntervalOpt(btn, val) {
+      document.querySelectorAll('.interval-btn').forEach(b => {
+        b.classList.remove('bg-telegram-outgoing', 'border-dark-primary', 'text-dark-on-surface');
+        b.classList.add('bg-card-obsidian', 'border-card-border', 'text-dark-on-surface-variant');
+      });
+      btn.classList.remove('bg-card-obsidian', 'border-card-border', 'text-dark-on-surface-variant');
+      btn.classList.add('bg-telegram-outgoing', 'border-dark-primary', 'text-dark-on-surface');
+      showToast('Polling interval set to ' + val);
+    }
+
+    function resetDefaults() {
+      document.querySelectorAll('#command-list input[type="checkbox"]').forEach(c => { c.checked = true; });
+      updateCommands();
+      showToast('Restored all 6 default commands');
+    }
+
+    function copyBotFather() {
+      const text = document.getElementById('botfather-preview').textContent;
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).catch(() => {});
+      }
+      showToast('Copied /setcommands payload for @BotFather');
+    }
+
+    function showToast(msg) {
+      const toast = document.getElementById('config-toast');
+      document.getElementById('toast-text').textContent = msg;
+      toast.hidden = false;
+    }
+  </script>
+
+
+<script src="preview.js"></script></body></html>

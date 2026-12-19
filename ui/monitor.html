@@ -1,0 +1,427 @@
+<!DOCTYPE html><html lang="en" class="dark"><head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Northstar Monitor Panel — Telegram Bot</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config">/** @type {import('tailwindcss').Config} */
+globalThis.tailwind = globalThis.tailwind || {};
+globalThis.tailwind.config = {
+  darkMode: 'class',
+  theme: {
+    extend: {
+      colors: {
+        'telegram-bg': '#0E1621',
+        'telegram-bubble': '#17212B',
+        'telegram-outgoing': '#2B5278',
+        'telegram-button': '#232E3C',
+        'telegram-button-hover': '#2B3948',
+        'card-obsidian': '#0B0F14',
+        'card-border': '#242C37',
+        'status-live': '#22C55E',
+        'status-unknown': '#F59E0B',
+        'status-down': '#EF4444',
+        'light-primary': '#0E3B60',
+        'light-on-primary': '#FFFFFF',
+        'light-primary-container': '#2B5278',
+        'light-on-primary-container': '#A0C5F1',
+        'light-secondary': '#526070',
+        'light-on-secondary': '#FFFFFF',
+        'light-secondary-container': '#D6E4F8',
+        'light-on-secondary-container': '#586676',
+        'light-tertiary': '#4D3400',
+        'light-on-tertiary': '#FFFFFF',
+        'light-error': '#BA1A1A',
+        'light-on-error': '#FFFFFF',
+        'light-background': '#F9F9FC',
+        'light-on-background': '#1A1C1E',
+        'light-surface': '#F9F9FC',
+        'light-surface-container-low': '#F4F3F7',
+        'light-surface-container': '#EEEDF1',
+        'light-surface-container-high': '#E8E8EB',
+        'light-on-surface': '#1A1C1E',
+        'light-on-surface-variant': '#42474E',
+        'light-outline': '#73777F',
+        'light-outline-variant': '#C2C7CF',
+        'dark-primary': '#A4CAF6',
+        'dark-on-primary': '#003257',
+        'dark-primary-container': '#2B5278',
+        'dark-on-primary-container': '#A0C5F1',
+        'dark-secondary': '#BAC8DB',
+        'dark-on-secondary': '#243141',
+        'dark-secondary-container': '#3D4A5A',
+        'dark-on-secondary-container': '#ACBACD',
+        'dark-tertiary': '#ECC077',
+        'dark-on-tertiary': '#422C00',
+        'dark-error': '#FFB4AB',
+        'dark-on-error': '#690005',
+        'dark-background': '#0E1621',
+        'dark-on-background': '#E2E2E6',
+        'dark-surface': '#17212B',
+        'dark-surface-container-low': '#0B0F14',
+        'dark-surface-container': '#1E2833',
+        'dark-surface-container-high': '#232E3C',
+        'dark-on-surface': '#E2E2E6',
+        'dark-on-surface-variant': '#9FACBF',
+        'dark-outline': '#73777F',
+        'dark-outline-variant': '#242C37',
+      },
+      borderRadius: {
+        'sm': '4px',
+        'DEFAULT': '6px',
+        'md': '12px',
+        'lg': '16px',
+        'full': '9999px',
+      },
+      spacing: {
+        'gutter-xs': '4px',
+        'gutter-sm': '8px',
+        'gutter-md': '12px',
+        'gutter-lg': '16px',
+        'gutter-xl': '24px',
+        'page-margin': '12px',
+      },
+      fontFamily: {
+        'headline': ['"Space Grotesk"', 'sans-serif'],
+        'title': ['"Space Grotesk"', 'sans-serif'],
+        'body': ['"Geist"', 'sans-serif'],
+        'label': ['"Geist"', 'sans-serif'],
+        'mono': ['"Geist Mono"', 'monospace'],
+      },
+      fontSize: {
+        'headline-lg': ['32px', { lineHeight: '38px', letterSpacing: '-0.5px', fontWeight: '700' }],
+        'headline-lg-mobile': ['22px', { lineHeight: '28px', letterSpacing: '-0.25px', fontWeight: '700' }],
+        'title-md': ['16px', { lineHeight: '22px', letterSpacing: '0px', fontWeight: '600' }],
+        'body-md': ['14px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '400' }],
+        'label-lg': ['13px', { lineHeight: '18px', letterSpacing: '0px', fontWeight: '500' }],
+        'label-sm': ['11px', { lineHeight: '14px', letterSpacing: '0.4px', fontWeight: '500' }],
+        'mono-md': ['13px', { lineHeight: '18px', letterSpacing: '0px', fontWeight: '600' }],
+      },
+      transitionDuration: {
+        'state-change': '100ms',
+        'surface-enter': '180ms',
+      },
+      transitionDelay: {
+        'state-change': '0ms',
+        'surface-enter': '0ms',
+      },
+      transitionTimingFunction: {
+        'state-change': 'ease-out',
+        'surface-enter': 'cubic-bezier(0.2, 0, 0, 1)',
+      },
+    },
+  },
+};
+if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
+</script>
+  <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@600;700&amp;family=Geist:wght@400;500;600&amp;family=Geist+Mono:wght@500;600&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>.material-symbols-outlined, .material-symbols-rounded, .material-symbols-sharp, .material-icons { display: inline-block; width: 1em; height: 1em; line-height: 1 !important; box-sizing: content-box; overflow: hidden; white-space: nowrap; direction: ltr; vertical-align: middle; } [hidden] { display: none !important; }</style>
+<style>[hidden]{display:none!important}button:focus-visible,input:focus-visible{outline:2px solid #a4caf6;outline-offset:3px}body{min-height:100vh!important}main{max-width:100%!important}button{min-height:34px}</style></head>
+<body data-panel="monitor" class="bg-telegram-bg text-dark-on-surface font-body min-h-screen antialiased" data-stitch-vh="min-h-screen===min-h-screen">
+  <main class="min-h-screen w-full max-w-md mx-auto px-page-margin py-gutter-md flex flex-col gap-gutter-sm" data-stitch-vh="min-h-screen===min-h-screen">
+
+    <!-- User /start command bubble -->
+    <div class="flex justify-end">
+      <div class="bg-telegram-outgoing text-dark-on-surface rounded-md rounded-br-sm px-gutter-md py-gutter-sm inline-flex items-end gap-gutter-sm">
+        <span data-design-text-token="body-md" class="font-body text-body-md">/start</span>
+        <span class="inline-flex items-center gap-gutter-xs text-dark-primary">
+          <span data-design-text-token="label-sm" class="font-mono text-label-sm tabular-nums text-dark-on-primary-container">00:35</span>
+          <span class="material-symbols-outlined text-label-lg text-dark-primary" aria-hidden="true">done_all</span>
+        </span>
+      </div>
+    </div>
+
+    <!-- Bot response container -->
+    <section class="flex flex-col gap-gutter-xs" aria-label="Northstar Social Monitor Bot Response">
+
+      <!-- Bot Message Bubble -->
+      <article data-component-id="card-action" data-component-type="card" data-component-variant="action" class="rounded-md rounded-bl-sm bg-telegram-bubble p-gutter-sm flex flex-col gap-gutter-md">
+        <!-- Dynamic Obsidian Status Card -->
+        <article data-component-id="card-elevated" data-component-type="card" data-component-variant="elevated" class="rounded-md bg-card-obsidian border border-card-border p-gutter-md flex flex-col gap-gutter-md">
+          <!-- Card Header -->
+          <header class="flex items-center justify-between gap-gutter-sm">
+            <span data-design-text-token="label-sm" class="font-mono text-label-sm uppercase tracking-wider text-dark-on-surface-variant">NORTHSTAR / SOCIAL MONITOR</span>
+            <span data-component-id="badge-numeric" data-component-type="badge" data-component-variant="numeric" role="status" class="inline-flex items-center justify-center px-gutter-sm py-gutter-xs rounded-full bg-telegram-button border border-card-border text-dark-on-surface">
+              <span data-design-text-token="label-sm" class="font-mono text-label-sm uppercase">OWNER</span>
+            </span>
+          </header>
+
+          <!-- Identity + Avatar -->
+          <div class="flex items-center justify-between gap-gutter-md">
+            <div class="flex flex-col gap-gutter-xs min-w-0">
+              <h1 data-design-text-token="title-md" class="font-headline text-title-md text-dark-on-surface leading-snug inline-flex items-center gap-gutter-xs">
+                <span>~ Shivank Mauryavanshi</span>
+                <span class="material-symbols-outlined text-label-lg text-dark-on-surface" style="font-variation-settings: &#39;FILL&#39; 1;" aria-hidden="true">favorite</span>
+                <span class="material-symbols-outlined text-label-lg text-dark-tertiary" style="font-variation-settings: &#39;FILL&#39; 1;" aria-hidden="true">auto_awesome</span>
+              </h1>
+              <p data-design-text-token="label-sm" class="font-mono text-label-sm text-dark-on-surface-variant tabular-nums">TELEGRAM / 2076••••32</p>
+            </div>
+            <div class="relative shrink-0">
+              <img src="https://lh3.googleusercontent.com/aida/ALJJyrAmd1rRidxCc_wUNHPh9HzHLYobYIihfInmNvi1PAa80nEcRbqNBc5u_jk9ftMjERgiphOskwXvoHAHFDK_pFehcaD2U9CSlc1HDvV1QvXrUY6yHHc3bxuN34gbcBOgUA3-Uyepcq6ejV6_8aFZvxfxCdS9XSP0ccbNZVKdG-kwgLhkUG-Z0YUF031X_msBz-WvqutdpiCoTiIp-9hR6qxbM1WtcgFihYNTFxaLbEKJOarrDxmcxg" alt="Owner avatar" class="w-12 h-12 rounded-full object-cover border-2 border-status-down">
+              <span class="absolute -bottom-1 -right-1 w-5 h-5 rounded-full bg-card-obsidian border border-card-border flex items-center justify-center text-dark-on-surface">
+                <span class="material-symbols-outlined text-label-sm" aria-hidden="true">add</span>
+              </span>
+            </div>
+          </div>
+
+          <!-- Membership Dates -->
+          <div class="grid grid-cols-2 gap-gutter-md pt-gutter-xs border-t border-card-border">
+            <div class="flex flex-col gap-gutter-xs">
+              <span data-design-text-token="label-sm" class="font-mono text-label-sm uppercase text-dark-on-surface-variant">MEMBER SINCE</span>
+              <span data-design-text-token="mono-md" class="font-mono text-mono-md text-dark-on-surface tabular-nums">08 DEC 2026</span>
+            </div>
+            <div class="flex flex-col gap-gutter-xs">
+              <span data-design-text-token="label-sm" class="font-mono text-label-sm uppercase text-dark-on-surface-variant">VALID THROUGH</span>
+              <span data-design-text-token="mono-md" class="font-mono text-mono-md text-dark-on-surface">LIFETIME</span>
+            </div>
+          </div>
+
+          <!-- Telemetry Metrics -->
+          <div class="grid grid-cols-[auto_1fr_auto_auto] gap-gutter-md pt-gutter-xs border-t border-card-border">
+            <div class="flex flex-col gap-gutter-xs">
+              <span data-design-text-token="label-sm" class="font-mono text-label-sm uppercase text-dark-on-surface-variant">TIME LEFT</span>
+              <span data-design-text-token="mono-md" class="font-mono text-mono-md text-dark-on-surface">∞</span>
+            </div>
+            <div class="flex flex-col gap-gutter-xs">
+              <span data-design-text-token="label-sm" class="font-mono text-label-sm uppercase text-dark-on-surface-variant">WATCHING</span>
+              <span id="card-watching" data-design-text-token="mono-md" class="font-mono text-mono-md text-dark-on-surface tabular-nums">0 / 999999</span>
+            </div>
+            <div class="flex flex-col gap-gutter-xs">
+              <span data-design-text-token="label-sm" class="font-mono text-label-sm uppercase text-dark-on-surface-variant">LIVE</span>
+              <span id="card-live" data-design-text-token="mono-md" class="font-mono text-mono-md text-status-live tabular-nums">0</span>
+            </div>
+            <div class="flex flex-col gap-gutter-xs">
+              <span data-design-text-token="label-sm" class="font-mono text-label-sm uppercase text-dark-on-surface-variant">DOWN</span>
+              <span id="card-down" data-design-text-token="mono-md" class="font-mono text-mono-md text-dark-on-surface tabular-nums">0</span>
+            </div>
+          </div>
+
+          <!-- Referral Progress Footer -->
+          <footer class="flex flex-col gap-gutter-xs pt-gutter-xs">
+            <div class="w-full h-1.5 rounded-full bg-telegram-button overflow-hidden">
+              <div class="w-0 h-full bg-dark-primary rounded-full"></div>
+            </div>
+            <span data-design-text-token="label-sm" class="font-mono text-label-sm uppercase text-dark-on-surface-variant tabular-nums">ACTIVE / REFERRALS 0 OF 5</span>
+          </footer>
+        </article>
+
+        <!-- Bot Message Body -->
+        <div id="bot-message-body" class="px-gutter-xs flex flex-col gap-gutter-md">
+          <p data-design-text-token="body-md" class="font-body text-body-md text-dark-on-surface inline-flex items-center gap-gutter-sm">
+            <span class="material-symbols-outlined text-title-md text-dark-tertiary" aria-hidden="true">waving_hand</span>
+            <span>Welcome to your Monitor Panel</span>
+          </p>
+
+          <!-- ACCOUNT -->
+          <div class="flex flex-col gap-gutter-xs">
+            <span data-design-text-token="label-sm" class="font-mono text-label-sm text-dark-on-surface-variant">─── ACCOUNT ───</span>
+            <p data-design-text-token="body-md" class="font-body text-body-md text-dark-on-surface inline-flex items-center gap-gutter-xs flex-wrap">
+              <span class="material-symbols-outlined text-label-lg text-dark-primary" style="font-variation-settings: &#39;FILL&#39; 1;" aria-hidden="true">person</span>
+              <span class="text-dark-primary font-mono tabular-nums">2076674032</span>
+              <span>· ~ SHIVANK Mauryavanshi</span>
+              <span class="material-symbols-outlined text-label-lg text-dark-on-surface" style="font-variation-settings: &#39;FILL&#39; 1;" aria-hidden="true">favorite</span>
+              <span class="material-symbols-outlined text-label-lg text-dark-tertiary" style="font-variation-settings: &#39;FILL&#39; 1;" aria-hidden="true">auto_awesome</span>
+            </p>
+            <p data-design-text-token="body-md" class="font-body text-body-md text-dark-on-surface inline-flex items-center gap-gutter-xs flex-wrap">
+              <span class="material-symbols-outlined text-label-lg text-dark-tertiary" aria-hidden="true">workspace_premium</span>
+              <span>OWNER ·</span>
+              <span class="material-symbols-outlined text-label-lg text-dark-on-surface-variant" aria-hidden="true">hourglass_empty</span>
+              <span>Lifetime ·</span>
+              <span class="text-status-live">ACTIVE</span>
+            </p>
+          </div>
+
+          <!-- WATCHLIST -->
+          <div class="flex flex-col gap-gutter-xs">
+            <span data-design-text-token="label-sm" class="font-mono text-label-sm text-dark-on-surface-variant">─── WATCHLIST ───</span>
+            <p data-design-text-token="body-md" class="font-body text-body-md text-dark-on-surface tabular-nums inline-flex items-center gap-gutter-xs">
+              <span class="material-symbols-outlined text-label-lg text-dark-tertiary" aria-hidden="true">inventory_2</span>
+              <span>Monitoring · 0 / 999999</span>
+            </p>
+            <p data-design-text-token="body-md" class="font-body text-body-md text-dark-on-surface tabular-nums inline-flex items-center gap-gutter-sm flex-wrap">
+              <span class="inline-flex items-center gap-gutter-xs"><span class="w-2.5 h-2.5 rounded-full bg-status-live inline-block"></span> Live: 0</span>
+              <span>·</span>
+              <span class="inline-flex items-center gap-gutter-xs"><span class="w-2.5 h-2.5 rounded-full bg-status-unknown inline-block"></span> Unknown: 0</span>
+              <span>·</span>
+              <span class="inline-flex items-center gap-gutter-xs"><span class="w-2.5 h-2.5 rounded-full bg-status-down inline-block"></span> Down: 0</span>
+            </p>
+            <p data-design-text-token="body-md" class="font-body text-body-md text-dark-on-surface tabular-nums inline-flex items-center gap-gutter-xs">
+              <span class="material-symbols-outlined text-label-lg text-dark-tertiary" style="font-variation-settings: &#39;FILL&#39; 1;" aria-hidden="true">notifications</span>
+              <span>Alerts: 0 unavailable · 0 recovered</span>
+            </p>
+          </div>
+
+          <!-- SYSTEM -->
+          <div class="flex flex-col gap-gutter-xs">
+            <span data-design-text-token="label-sm" class="font-mono text-label-sm text-dark-on-surface-variant">─── SYSTEM ───</span>
+            <p data-design-text-token="body-md" class="font-body text-body-md text-dark-on-surface tabular-nums inline-flex items-center gap-gutter-xs">
+              <span class="material-symbols-outlined text-label-lg text-status-live" style="font-variation-settings: &#39;FILL&#39; 1;" aria-hidden="true">lock</span>
+              <span>ONLINE ·</span>
+              <span class="material-symbols-outlined text-label-lg text-dark-tertiary" style="font-variation-settings: &#39;FILL&#39; 1;" aria-hidden="true">bolt</span>
+              <span id="sys-latency">— ms</span>
+            </p>
+            <p data-design-text-token="body-md" class="font-body text-body-md text-dark-on-surface-variant inline-flex items-center gap-gutter-xs">
+              <span class="material-symbols-outlined text-label-lg text-dark-on-surface-variant" aria-hidden="true">timer</span>
+              <span>waiting for a target</span>
+            </p>
+          </div>
+
+          <!-- Footer command hint + timestamp -->
+          <footer class="flex items-center justify-between gap-gutter-sm pt-gutter-xs">
+            <button type="button" onclick="showPanel(&#39;commands&#39;)" class="text-left font-body text-body-md text-dark-on-surface hover:text-dark-primary transition-colors duration-state-change inline-flex items-center gap-gutter-xs">
+              <span class="material-symbols-outlined text-label-lg text-dark-primary" aria-hidden="true">menu_book</span>
+              <span><span class="text-dark-primary font-mono">/cmd</span> — all commands</span>
+            </button>
+            <span id="msg-time" data-design-text-token="label-sm" class="font-mono text-label-sm text-dark-on-surface-variant tabular-nums">00:35</span>
+          </footer>
+        </div>
+
+        <!-- Secondary Interactive Panel (shown on button click) -->
+        <div id="bot-secondary-panel" hidden class="px-gutter-xs flex flex-col gap-gutter-md">
+          <div class="flex items-center justify-between gap-gutter-sm">
+            <span id="sec-title" data-design-text-token="title-md" class="font-headline text-title-md text-dark-on-surface">Panel</span>
+            <button type="button" onclick="showPanel(&#39;dashboard&#39;)" class="font-mono text-label-sm text-dark-primary hover:underline">← Back</button>
+          </div>
+          <div id="sec-content" class="flex flex-col gap-gutter-sm font-body text-body-md text-dark-on-surface-variant"></div>
+          <footer class="flex items-center justify-between gap-gutter-sm pt-gutter-xs">
+            <span data-design-text-token="label-sm" class="font-mono text-label-sm text-dark-on-surface-variant">/cmd — all commands</span>
+            <span id="sec-time" data-design-text-token="label-sm" class="font-mono text-label-sm text-dark-on-surface-variant tabular-nums">00:35</span>
+          </footer>
+        </div>
+      </article>
+
+      <!-- 2-Column Telegram Inline Keyboard -->
+      <nav aria-label="Bot inline keyboard" class="grid grid-cols-2 gap-gutter-xs">
+        <button data-component-id="button-primary" data-component-type="button" data-component-variant="primary" type="button" onclick="showPanel(&#39;dashboard&#39;)" class="inline-flex items-center justify-center gap-gutter-sm px-gutter-md py-gutter-sm rounded bg-telegram-button hover:bg-telegram-button-hover text-dark-on-surface transition-colors duration-state-change ease-state-change">
+          <span class="material-symbols-outlined text-label-lg text-dark-on-surface-variant" aria-hidden="true">dashboard</span>
+          <span data-design-text-token="label-lg" class="font-label text-label-lg">Dashboard</span>
+        </button>
+
+        <button data-component-id="button-primary" data-component-type="button" data-component-variant="primary" type="button" onclick="showPanel(&#39;targets&#39;)" class="inline-flex items-center justify-center gap-gutter-sm px-gutter-md py-gutter-sm rounded bg-telegram-button hover:bg-telegram-button-hover text-dark-on-surface transition-colors duration-state-change ease-state-change">
+          <span class="material-symbols-outlined text-label-lg text-status-unknown" aria-hidden="true">track_changes</span>
+          <span data-design-text-token="label-lg" class="font-label text-label-lg">My Targets</span>
+        </button>
+
+        <button data-component-id="button-primary" data-component-type="button" data-component-variant="primary" type="button" onclick="showPanel(&#39;add&#39;)" class="inline-flex items-center justify-center gap-gutter-sm px-gutter-md py-gutter-sm rounded bg-telegram-button hover:bg-telegram-button-hover text-dark-on-surface transition-colors duration-state-change ease-state-change">
+          <span class="material-symbols-outlined text-label-lg text-dark-on-surface-variant" aria-hidden="true">add</span>
+          <span data-design-text-token="label-lg" class="font-label text-label-lg">Add</span>
+        </button>
+
+        <button data-component-id="button-primary" data-component-type="button" data-component-variant="primary" type="button" onclick="showPanel(&#39;plans&#39;)" class="inline-flex items-center justify-center gap-gutter-sm px-gutter-md py-gutter-sm rounded bg-telegram-button hover:bg-telegram-button-hover text-dark-on-surface transition-colors duration-state-change ease-state-change">
+          <span class="material-symbols-outlined text-label-lg text-dark-primary" aria-hidden="true">diamond</span>
+          <span data-design-text-token="label-lg" class="font-label text-label-lg">Plans</span>
+        </button>
+
+        <button data-component-id="button-primary" data-component-type="button" data-component-variant="primary" type="button" onclick="showPanel(&#39;notifications&#39;)" class="inline-flex items-center justify-center gap-gutter-sm px-gutter-md py-gutter-sm rounded bg-telegram-button hover:bg-telegram-button-hover text-dark-on-surface transition-colors duration-state-change ease-state-change">
+          <span class="material-symbols-outlined text-label-lg text-status-down" aria-hidden="true">priority_high</span>
+          <span data-design-text-token="label-lg" class="font-label text-label-lg">Notifications</span>
+        </button>
+
+        <button data-component-id="button-primary" data-component-type="button" data-component-variant="primary" type="button" onclick="showPanel(&#39;settings&#39;)" class="inline-flex items-center justify-center gap-gutter-sm px-gutter-md py-gutter-sm rounded bg-telegram-button hover:bg-telegram-button-hover text-dark-on-surface transition-colors duration-state-change ease-state-change">
+          <span class="material-symbols-outlined text-label-lg text-dark-on-surface-variant" aria-hidden="true">settings</span>
+          <span data-design-text-token="label-lg" class="font-label text-label-lg">Settings</span>
+        </button>
+
+        <button data-component-id="button-primary" data-component-type="button" data-component-variant="primary" type="button" onclick="showPanel(&#39;commands&#39;)" class="inline-flex items-center justify-center gap-gutter-sm px-gutter-md py-gutter-sm rounded bg-telegram-button hover:bg-telegram-button-hover text-dark-on-surface transition-colors duration-state-change ease-state-change">
+          <span class="material-symbols-outlined text-label-lg text-dark-on-surface-variant" aria-hidden="true">terminal</span>
+          <span data-design-text-token="label-lg" class="font-label text-label-lg">Commands</span>
+        </button>
+
+        <button data-component-id="button-primary" data-component-type="button" data-component-variant="primary" type="button" onclick="showPanel(&#39;language&#39;)" class="inline-flex items-center justify-center gap-gutter-sm px-gutter-md py-gutter-sm rounded bg-telegram-button hover:bg-telegram-button-hover text-dark-on-surface transition-colors duration-state-change ease-state-change">
+          <span class="material-symbols-outlined text-label-lg text-dark-on-surface-variant" aria-hidden="true">translate</span>
+          <span data-design-text-token="label-lg" class="font-label text-label-lg">Language</span>
+        </button>
+
+        <button data-component-id="button-primary" data-component-type="button" data-component-variant="primary" type="button" onclick="showPanel(&#39;invite&#39;)" class="inline-flex items-center justify-center gap-gutter-sm px-gutter-md py-gutter-sm rounded bg-telegram-button hover:bg-telegram-button-hover text-dark-on-surface transition-colors duration-state-change ease-state-change">
+          <span class="material-symbols-outlined text-label-lg text-dark-on-surface-variant" aria-hidden="true">send</span>
+          <span data-design-text-token="label-lg" class="font-label text-label-lg">Invite</span>
+        </button>
+
+        <button data-component-id="button-primary" data-component-type="button" data-component-variant="primary" type="button" onclick="showPanel(&#39;extras&#39;)" class="inline-flex items-center justify-center gap-gutter-sm px-gutter-md py-gutter-sm rounded bg-telegram-button hover:bg-telegram-button-hover text-dark-on-surface transition-colors duration-state-change ease-state-change">
+          <span class="material-symbols-outlined text-label-lg text-dark-on-surface-variant" aria-hidden="true">edit</span>
+          <span data-design-text-token="label-lg" class="font-label text-label-lg">Extras</span>
+        </button>
+
+        <button data-component-id="button-primary" data-component-type="button" data-component-variant="primary" type="button" onclick="showPanel(&#39;support&#39;)" class="inline-flex items-center justify-center gap-gutter-sm px-gutter-md py-gutter-sm rounded bg-telegram-button hover:bg-telegram-button-hover text-dark-on-surface transition-colors duration-state-change ease-state-change">
+          <span class="material-symbols-outlined text-label-lg text-dark-on-surface-variant" aria-hidden="true">support_agent</span>
+          <span data-design-text-token="label-lg" class="font-label text-label-lg">Support</span>
+        </button>
+
+        <button data-component-id="button-primary" data-component-type="button" data-component-variant="primary" type="button" onclick="refreshStatus()" class="inline-flex items-center justify-center gap-gutter-sm px-gutter-md py-gutter-sm rounded bg-telegram-button hover:bg-telegram-button-hover text-dark-on-surface transition-colors duration-state-change ease-state-change">
+          <span class="material-symbols-outlined text-label-lg text-dark-on-surface-variant" aria-hidden="true">refresh</span>
+          <span data-design-text-token="label-lg" class="font-label text-label-lg">Refresh</span>
+        </button>
+      </nav>
+    </section>
+
+  </main>
+
+  <script>
+    const panels = {
+      targets: {
+        title: '🍑 My Targets (0 / 999999)',
+        html: '<p>Your watchlist is currently empty.</p><p class="text-dark-on-surface">Tap <strong>+ Add</strong> or send <span class="font-mono text-dark-primary">/add @username</span> to start monitoring an account.</p>'
+      },
+      add: {
+        title: '➕ Add New Target',
+        html: '<p>Send a social handle or profile URL to monitor:</p><p class="font-mono text-dark-primary bg-card-obsidian border border-card-border rounded px-gutter-sm py-gutter-xs">/add @instagram_handle</p>'
+      },
+      plans: {
+        title: '💎 Membership Plans',
+        html: '<p>Current Plan: <strong class="text-dark-on-surface">OWNER · Lifetime</strong></p><p>Watchlist Limit: <span class="font-mono text-dark-on-surface">999,999 targets</span></p>'
+      },
+      notifications: {
+        title: '❗ Notifications',
+        html: '<p>Alerts: <span class="text-status-live font-medium">ENABLED</span></p><p>Instant ping on unavailable &amp; recovered status changes.</p>'
+      },
+      settings: {
+        title: '⚙️ Monitor Settings',
+        html: '<p>Check Interval: <span class="font-mono text-dark-on-surface">30s</span></p><p>Silent Mode: <span class="font-mono text-dark-on-surface">OFF</span></p>'
+      },
+      commands: {
+        title: '📖 All Commands',
+        html: '<p class="font-mono text-dark-primary">/start <span class="text-dark-on-surface-variant">— Open Monitor Panel</span></p><p class="font-mono text-dark-primary">/add &lt;handle&gt; <span class="text-dark-on-surface-variant">— Add target</span></p><p class="font-mono text-dark-primary">/list <span class="text-dark-on-surface-variant">— View watchlist</span></p><p class="font-mono text-dark-primary">/cmd <span class="text-dark-on-surface-variant">— Command reference</span></p>'
+      },
+      language: {
+        title: '🌐 Language',
+        html: '<p>Active language: <strong class="text-dark-on-surface">English (US)</strong></p>'
+      },
+      invite: {
+        title: '📨 Invite & Referrals',
+        html: '<p>Referrals: <span class="font-mono text-dark-on-surface">0 / 5</span></p><p class="font-mono text-dark-primary">https://t.me/NorthstarMonitorBot?start=ref2076</p>'
+      },
+      extras: {
+        title: '✏️ Extras & Tools',
+        html: '<p>Bulk import, webhook export, and status card theme tools.</p>'
+      },
+      support: {
+        title: '♟️ Support',
+        html: '<p>Need help recovering your bot token or .env config? Contact <span class="font-mono text-dark-primary">@NorthstarSupport</span>.</p>'
+      }
+    };
+
+    function showPanel(key) {
+      const mainBody = document.getElementById('bot-message-body');
+      const secPanel = document.getElementById('bot-secondary-panel');
+      if (key === 'dashboard') {
+        secPanel.hidden = true;
+        mainBody.hidden = false;
+        return;
+      }
+      const data = panels[key];
+      if (!data) return;
+      document.getElementById('sec-title').textContent = data.title;
+      document.getElementById('sec-content').innerHTML = data.html;
+      mainBody.hidden = true;
+      secPanel.hidden = false;
+    }
+
+    function refreshStatus() {
+      const ms = Math.floor(18 + Math.random() * 19);
+      document.getElementById('sys-latency').textContent = ms + ' ms';
+      showPanel('dashboard');
+    }
+  </script>
+
+
+<script src="preview.js"></script></body></html>

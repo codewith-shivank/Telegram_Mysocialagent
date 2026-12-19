@@ -9,3 +9,13 @@ venv/
 .venv-telegram/
 private-data/
 .env.telegram
+RazorKeys/
+*.env
+.env.*
+!.env.telegram.example
+*.db-wal
+*.db-shm
+*.sqlite*
+sandbox/
+.ruff_cache/
+*.log

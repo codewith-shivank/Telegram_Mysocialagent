@@ -1,148 +1,244 @@
-# Insta Monitor — private Telegram evidence tracker
+# MySocialAgent Telegram Bot
 
-**Under development; not production-ready.** The existing bot uses local polling,
-SQLite and local evidence files. The running process may use an earlier version until
-it is restarted. See [test results](TEST_REPORT.md) for observed live and mocked results.
+MySocialAgent is a private Telegram bot for manual social account watchlists, evidence and case records, membership management, and (when configured) Instagram account checks and WhatsApp alerts. It includes an owner operations panel and a separate web account and payment portal.
 
-## Windows setup
+> **Release state:** Private release candidate. Public launch and live transactions are gated. Test every integration in its intended sandbox and complete the checklist in [docs/LAUNCH.md](docs/LAUNCH.md) before enabling public access or live payments.
 
-From PowerShell in this folder:
+## Contents
+
+- [Reference bot comparison and missing features](docs/reference/README.md)
+- [Features](#features)
+- [Plans and limits](#plans-and-limits)
+- [Bot commands and menus](#bot-commands-and-menus)
+- [Web portal](#web-portal)
+- [Integrations](#integrations)
+- [Install and run on Windows](#install-and-run-on-windows)
+- [Configuration](#configuration)
+- [Data, privacy, and security](#data-privacy-and-security)
+- [Backup and recovery](#backup-and-recovery)
+- [Project files](#project-files)
+- [Verification and launch readiness](#verification-and-launch-readiness)
+- [More documentation](#more-documentation)
+
+## Features
+
+### Watchlists and monitoring
+
+- Add a social account handle and record a manual status: `ACTIVE`, `UNAVAILABLE`, or `UNKNOWN`.
+- View the current watchlist and observation history; remove a target while retaining its history.
+- Open a monitor card by sending an ordinary private message.
+- Automatic checks cover one authorized Instagram professional account per eligible workspace. They compare username, followers, following, post count and bio. A failed request is recorded as `UNKNOWN` and delays the next check.
+- Open **My Targets → Linked account** to see the latest result, request a check when due or view the last 15 snapshots. Adding a handle to the manual watchlist does not schedule checks for it.
+- Mute future notifications while scheduled checks continue.
+
+### Cases and evidence
+
+- Create, search, and review private cases; attach and export evidence.
+- Accepted attachments: PNG, JPEG, PDF, MP4, or UTF-8 TXT, up to 10 MiB per file.
+- ZIP export checks SHA-256 hashes and includes the draft, a manifest and up to 40 MiB of attachments. Customers can have up to 5,000 active attachments.
+- Export case materials as TXT, PDF, CSV, JSON, and ZIP.
+- Hashes verify file bytes only. Review generated drafts before using them. Deleting a case does not remove the original evidence files from disk.
+
+### Accounts and membership
+
+- Basic, Pro, and Premium fixed-term access; there is no automatic renewal.
+- View plan, usage, purchase receipts, referrals, support, notification preferences, terms, privacy, and refund policy.
+- Referral links attribute a first visit; they do not pay cash or credit.
+- Promotional codes grant a configured term, use count, and expiry.
+- Existing records remain viewable and exportable when a quota is reached; new records are subject to current limits.
+
+### Owner operations
+
+The private `/admin` panel includes member and usage review, plan configuration, coupons, referrals, support tickets, broadcast preview, payment review, and event history. The owner can block/unblock users, grant or revoke terms, manage a member's targets, respond to support, and review full refunds. Revoking a grant does not refund a payment. Broadcasts require a preview confirmation and recipient opt-in.
+
+### Diagnostics and recovery
+
+- `/status` reports runtime and integration state; `/logs` supports checks, filtering, paging, and clearing recent session events.
+- `/settings` provides a database backup; `/recover env` is an owner-only local configuration diagnostic.
+- `health.py` checks scheduler and dispatcher heartbeats for deployments that expose the portal health endpoint.
+- `/meta` prepares a local support draft; it does not submit a Meta form.
+
+## Plans and limits
+
+Defaults are configurable by the owner in `/admin` and stored in the membership ledger. These are the approved starting prices and limits documented in the launch checklist.
+
+| Feature | Basic | Pro | Premium |
+| --- | ---: | ---: | ---: |
+| Web purchase, 30 / 365 days | Free | ₹199 / ₹1,990 | ₹499 / ₹4,990 |
+| Telegram Stars, 30 / 365 days | Free | 150 / 1,500 | 375 / 3,750 |
+| Manual watchlist targets | 5 | 30 | 100 |
+| Cases | 10 | 100 | 500 |
+| Attachment storage | 25 MiB | 250 MiB | 1,024 MiB |
+| Authorized professional Instagram accounts | 0 | 1 | 1 |
+| Minimum scheduled check interval | Disabled | 60 minutes | 15 minutes |
+| WhatsApp alerts | No | No | Yes, with approved setup and opt-in |
+| Priority delivery | No | No | Yes |
+
+Terms are prepaid fixed durations, not calendar-month subscriptions. Same-tier purchases extend access. Premium starts immediately while remaining Pro time continues. Lower-tier terms queue after current access. At expiry, the highest remaining entitlement applies, or Basic. Plan changes affect new orders; existing invoices retain their quoted amount.
+
+## Bot commands and menus
+
+Use these commands in a private chat with the bot. Button menus may vary by account role and current state. `/cancel` exits an active form. Stale buttons can expire after navigating away.
+
+| Command | Purpose |
+| --- | --- |
+| `/start`, `/menu` | Open the account, watchlist, and system panel |
+| `/add @handle [status]` | Record a manual observation; status defaults to `UNKNOWN` |
+| `/list`, `/monitor` | List manual targets and open the linked account when configured |
+| `/history` | View observations |
+| `/remove @handle` | Remove target while keeping history |
+| `/status` | Check runtime and latest monitoring status |
+| `/settings` | Review settings or download a database backup |
+| `/cmd` | Preview and save Telegram menu entries. The owner can set the Telegram long-poll timeout, independent of Instagram check frequency. |
+| `/logs` | Check, filter, page through, or clear recent session events |
+| `/recover`, `/recover env` | Owner-only environment checks and recovery helpers |
+| `/admin` | Open the owner's operations panel in private chat |
+| `/newcase`, `/cases`, `/export` | Create, search, review, or export cases and evidence |
+| `/meta` | Prepare a local support draft (owner only) |
+| `/plans`, `/profile` | View access, term dates, quotas, promotional codes and purchase options |
+| `/webcode` | Request a one-time web sign-in code valid for two minutes when web sign-in is enabled |
+| `/receipts` | Review the latest 12 orders or cancel a pending Stars invoice |
+| `/invite` | Open referral link information |
+| `/notifications` | Configure notifications and optional WhatsApp alerts |
+| `/help` | Show usage tips, policy links and the support button |
+| `/support`, `/paysupport` | Open the same ticket form. Send one message of 1–800 characters. |
+| `/privacy`, `/terms`, `/refund` | View current policy drafts |
+| `/cancel` | Exit an active form |
+
+The table covers 30 command names across roles. The editable Telegram menu has 16 standard entries and two additional owner entries. Other commands can be typed directly. Unknown commands return to Home.
+
+**Home buttons** include Dashboard, My Targets, Add, Plans, Notifications, Settings, Commands, Language, Invite, Extras, Support and Refresh. Dashboard shows case counts, attachments, manual observations and database health. Extras opens evidence tools, history and diagnostics. Language currently reports English only. The panel masks the Telegram ID and this version has no `/id` command.
+
+During private release, the bot ignores group commands and serves the owner and configured testers in private chat. After public launch, group commands offer a link to private chat. Cases and evidence stay in private chat.
+
+## Web portal
+
+`portal.py` provides the HTTPS web account and checkout service, separate from the Telegram bot process. Its routes are:
+
+| Route | Purpose |
+| --- | --- |
+| `/` | Web account interface |
+| `/privacy`, `/terms`, `/refund` | Policy text |
+| `/health` | Returns ready only when scheduler and dispatcher heartbeats are recent |
+| `/login`, `/logout` | Authenticated web session operations |
+| `/account` | Plan, price, and receipt data for the signed-in account |
+| `/checkout`, `/confirmation` | Razorpay checkout lifecycle |
+| `/hooks/razorpay` | Signed payment and refund webhook processing |
+| `/hooks/instagram` | Optional verified Instagram messaging webhook |
+
+When Razorpay is enabled, request `/webcode` in private chat and enter it on the separate HTTPS portal within two minutes. Sessions use secure, HTTP-only, same-site cookies with a 30-minute lifetime. The account and checkout routes are closed when Razorpay is disabled. See [docs/OPERATIONS.md](docs/OPERATIONS.md).
+
+## Integrations
+
+### Telegram
+
+The main bot uses long polling and should run as one instance per bot token. A Windows mutex prevents a second local instance. Payment sandbox mode uses a dedicated Telegram test-environment bot and the test API endpoint; do not use the main bot for test billing.
+
+### Razorpay
+
+The independent web checkout supports Razorpay orders, signed webhooks, payment reconciliation, manual capture support, receipts, and full refund processing. Configure payment mode, test/live credentials, webhook URL and secret deliberately. Test key material belongs in protected local configuration; never put it in the website, Git, chat, or container image. Capture and refund flows still require end-to-end provider verification as listed in the launch checklist.
+
+### Telegram Stars
+
+The bot can issue invoices for digital membership terms, validate pre-checkout, record successful payment, and process Telegram-reported refunds. Exercise successful payment, cancellation, replay protection, and refund in a separate test environment before enabling it for customers.
+
+### Instagram monitoring
+
+Monitoring requires a linked professional Instagram account and valid Meta permissions. Owner monitoring uses `INSTAGRAM_ACCESS_TOKEN`; choose the matching login method and API version. Customer-linked monitoring uses per-user account and token settings as described in [docs/OPERATIONS.md](docs/OPERATIONS.md). Configure an interval from 900 to 86400 seconds for the owner monitor. API errors and throttling are surfaced as check failures.
+
+### Instagram messaging
+
+Optional inbound Instagram message handling is disabled by default and requires Meta app review and webhook configuration. With the feature approved and enabled, the webhook verifies signatures and recipient, ignores echoes, deduplicates message IDs, and only responds to the configured `MONITOR` keyword within its supported time window. This is separate from account availability monitoring.
+
+### WhatsApp alerts
+
+Optional WhatsApp template alerts require a Meta-approved template, WhatsApp access token and phone-number ID, destination in international digits without `+`, configured language, an eligible plan, and explicit member opt-in. The sender reports API acceptance; delivery and read status need independent confirmation. Verify consent and opt-out handling before launch. Provider messaging charges may apply.
+
+**Owner limitation** — [the member scanner](workers.py) skips the owner. The [owner monitor](instagram_monitor.py) sends linked Instagram changes through Telegram only. A WhatsApp recipient mapping for the owner alone cannot enable those alerts. Eligible members can opt in under `/notifications` after setup. This integration sends profile changes and does not monitor whether phone numbers are registered on WhatsApp.
+
+## Install and run on Windows
+
+Use Python 3.11 or newer. Open PowerShell in the project directory:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\setup.ps1
-# Edit .env.telegram locally; enter bot token and numeric admin ID. Never share the token.
+# Configure TELEGRAM_BOT_TOKEN and TELEGRAM_ADMIN_ID in the local .env.telegram.
 powershell -NoProfile -ExecutionPolicy Bypass -File .\test-telegram.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File .\start-telegram.ps1
 ```
 
-The execution-policy change applies to that process only. Setup installs pinned
-dependencies into `.venv-telegram` and preserves existing configuration. Stop with
-Ctrl+C. **Anyone who finds the bot can use its public functions in a private chat**
-while it is running. Each Telegram user has a separate local database and evidence
-directory. `TELEGRAM_ADMIN_ID` identifies the owner and retains access to the original
-data, the owner's Meta request workflow and linked Instagram integration; those two
-owner-specific features are not shared with other users.
+Setup preserves existing configuration. Process environment variables take priority over `.env.telegram`. Run a single polling instance. Stop a foreground bot with Ctrl+C and restart it after code or configuration changes. Check `/status` and `/logs` after startup. Keep tokens, backups, and evidence out of Git and chat.
 
-In groups and supergroups, commands receive only an **Open private chat** button;
-case details, files and exports are handled in private chats, not inside the group.
-Add the bot to a group and send `/start@YourBotUsername` to obtain the link. Telegram
-privacy settings may limit which group messages reach a bot. Group workflow, public
-access and cross-user isolation have not yet been live tested with a second account.
-Public users' data consumes this computer's disk; leave the bot stopped if you do
-not intend to accept public requests.
+For a separate isolated UI preview, run `powershell -NoProfile -ExecutionPolicy Bypass -File .\start-preview.ps1` and open `http://127.0.0.1:8765`. The preview is only a design reference; it does not run the bot or payment portal. Do not expose it to the internet.
 
-## What is implemented
+## Configuration
 
-### Prepare a Meta support response
+The checked-in `.env.telegram.example` documents variable names. The active `.env.telegram` is local configuration and must stay untracked. Values from process environment override file values. `settings.py` can also load an alternate file through `BOT_ENV_FILE`.
 
-Choose **Open Meta Case** (or send `/meta`) and create or resume a draft. **Add Form
-Fields** lets you enter each exact label from the form, whether it is required, and
-its character limit if shown. Add fields in form order; use **Edit Form Fields** to
-correct their labels, requirements, or limits. The bot does not access the Meta page
-or infer its fields. Authentication-secret fields are not supported: never send a
-password, OTP, cookie or session token.
+Core bot settings:
 
-Choose **Enter Answers** to answer one field at a time; optional fields can be
-skipped. **Back**, **Edit Answers**, and **Cancel** are available. Cancel leaves the
-saved draft intact, including an in-progress field definition. Resume it through
-`/meta` after restarting. Blank required answers are marked missing in Preview and
-the TXT. A missing or skipped optional answer is marked not provided. Field labels
-are limited to 200 characters, up to 50 fields per draft; the local answer ceiling
-is 12,000 Unicode code points, and an individual Telegram text message may have a
-lower length limit. If the form has a different counting rule, review it manually.
+| Variable | Purpose |
+| --- | --- |
+| `TELEGRAM_BOT_TOKEN` | Main bot token |
+| `TELEGRAM_ADMIN_ID` | Numeric owner Telegram ID |
+| `TELEGRAM_DATABASE_PATH` | Owner's evidence database. A separate `members.db` in the same directory stores membership and billing data. |
+| `EVIDENCE_DIRECTORY` | Private evidence storage path |
+| `BOT_TIMEZONE` | Display and schedule timezone |
+| `TESTER_IDS` | Comma-separated tester IDs for private testing |
+| `PUBLIC_LAUNCH_APPROVED` | Explicit public access gate; keep false until launch approval |
 
-**Attach Evidence** stores received bytes locally with size and SHA-256. Use a file
-attachment to avoid Telegram image compression. The TXT contains an evidence
-inventory, not the attachments themselves. **Export Answers** sends a draft in the
-entered form order; **Open Meta Request** opens the configured request link. You
-must paste answers, attach evidence, review and submit yourself. No login, scraping,
-form entry or submission is performed by the bot. Telegram and local storage are
-not end-to-end encrypted; enter only the personal information needed for the request.
+Case exports are sent directly to Telegram. The current export handlers do not read `EXPORT_DIRECTORY`.
 
-The menu links to case creation, evidence attachments, preview, export, search,
-case listing, manual account observations and a basic dashboard. Cases require
-confirmation before saving. Case details and statuses can be edited; deletion asks
-for confirmation and removes database records, but **retains evidence files on disk**.
-You can search up to 20 matching cases. Duplicate supported content pairs resolve
-to the existing case; timestamp fields and entered URLs remain unaltered.
+Owner monitoring uses `INSTAGRAM_MONITOR_ENABLED`, `INSTAGRAM_ACCESS_TOKEN`, `INSTAGRAM_FACEBOOK_IG_ID`, `INSTAGRAM_API_VERSION` and `INSTAGRAM_MONITOR_INTERVAL_SECONDS`. Member monitoring uses `IG_ACCOUNT_<Telegram user ID>` and `IG_TOKEN_<Telegram user ID>`. WhatsApp uses `WHATSAPP_TOKEN`, `WHATSAPP_PHONE_ID`, `WHATSAPP_TEMPLATE`, `WHATSAPP_LANGUAGE` and `WHATSAPP_TO_<Telegram user ID>`. See the [operations guide](docs/OPERATIONS.md) for setup.
 
-TXT, PDF, CSV, JSON and ZIP export are implemented. ZIP includes a manifest and
-original file bytes, checked against SHA-256 before packaging, up to 40 MiB total
-attachment size. PDF requires Arial on Windows or DejaVu Sans on Linux; verify
-glyph rendering before relying on it. Preview, PDF, TXT and ZIP share the current
-draft snapshot until case/evidence changes. CSV/JSON reflect stored current data.
+Payment settings include `PAYMENTS_MODE`, `STARS_ENABLED`, `RAZORPAY_ENABLED`, Razorpay credentials and webhook secret, plus pricing, test, and live approval gates. Keep the mode `off` unless a separately configured test or live deployment is intended. Test mode requires an isolated database and evidence path under the sandbox directory; it also requires a dedicated Telegram test bot. Follow [docs/OPERATIONS.md](docs/OPERATIONS.md) and [docs/LAUNCH.md](docs/LAUNCH.md), not production credentials copied into a test setup.
 
-Send files as documents to preserve bytes; Telegram may compress photos. Supported
-files: PNG, JPEG, PDF, MP4 and UTF-8 TXT up to 10 MiB each. Text and URLs can be
-stored as notes. Hashes establish byte integrity, not ownership or authenticity.
-Drafts contain user-supplied unverified assertions and are for manual review only.
-Telegram bot chats are **not end-to-end encrypted**; secure local files and backups.
+## Data, privacy, and security
 
-Monitoring offers manual observations and an **optional official Instagram API**
-check for the single authorized professional account represented by your API token.
-The API can record follower/following/post counts and bio/username changes where
-available, and notify the configured private admin on changes. This is not a general
-availability/ban check: API errors are UNKNOWN, not evidence of a ban. Other users'
-accounts are manual observations only; profile cards, mute/quiet hours, configurable
-Telegram-side intervals and scheduled digests are not implemented. More details and
-missing features are in [feature parity](FEATURE_PARITY.md) and [test report](TEST_REPORT.md).
-The latest source can remove an account from the watchlist while keeping its history;
-this specific addition requires another bot restart to appear.
+- Owner data uses the configured database. Other allowed users have separate databases and evidence under `users/<user-id>` beside the ledger.
+- Telegram messages and the local database are not end-to-end encrypted. Protect the host and backups; never send passwords, cookies, or authentication codes to the bot.
+- Public access is gated until launch approval. Group commands are ignored during private release.
+- Plan limits apply to targets, cases, and retained attachment bytes. Review generated exports and drafts before sharing.
+- Meta support forms are never submitted by the bot. Linked Instagram checks require authorized account access.
+- Keep secrets in local untracked files or a secret manager. Rotate exposed tokens promptly. Do not commit `.env.telegram`, `RazorKeys`, databases, evidence, or backups.
 
-### Optional official Instagram API setup
+## Backup and recovery
 
-Default is off and the bot works without this integration. To try it, use Meta's
-[Instagram API documentation](https://www.postman.com/meta/instagram/documentation/6yqw8pt/instagram-api)
-and [Instagram Login API information](https://developers.facebook.com/docs/instagram/platform/instagram-api/changelog/)
-to obtain an authorized Instagram Login access token for your own professional
-account with the applicable `instagram_business_basic` permission. Configuration,
-developer access and app review may be required by Meta. Do not use an Instagram
-session cookie or send any token to Telegram or chat. Add the following locally to
-`.env.telegram` (do not overwrite its existing settings):
-
-```dotenv
-INSTAGRAM_MONITOR_ENABLED=true
-INSTAGRAM_ACCESS_TOKEN=your_instagram_login_api_access_token
-INSTAGRAM_API_VERSION=v24.0
-INSTAGRAM_MONITOR_INTERVAL_SECONDS=3600
-```
-
-Replace the placeholder locally, and select an API version currently supported for
-your app. Start with the command above and open Monitoring → Linked professional
-account. The interval is 900–86400 seconds; the bot backs off on errors or rate limits,
-including on-demand checks, and resumes scheduling after restart. Checks only run
-while the bot is running. Existing `.env.telegram` files are not modified by setup.
-Snapshot values and timestamps are stored locally. Notifications go only to the
-configured admin; a failed delivery is not retried. No live Meta API call or token
-has been tested in this project, so permissions, available fields and API version
-must be verified for your account. Scheduled notifications require the bot to run.
-There is no automated platform reporting or takedown function.
-
-## Backup and restore
-
-Stop the bot before copying both database and evidence for a consistent snapshot.
-The following uses default paths and refuses to overwrite an existing destination:
+Stop the bot before making a filesystem copy. Back up the complete private-data directory, including member directories and evidence, plus any custom database or evidence paths. An in-chat backup contains only the requesting user's database. Preserve the current data before restoring, restore to a separate directory, update local paths, and verify the database and attachments before restarting:
 
 ```powershell
-$backup = 'private-data/backup-' + (Get-Date -Format 'yyyyMMdd-HHmmss')
-New-Item -ItemType Directory -Path $backup
-.\.venv-telegram\Scripts\python.exe telegram_evidence.py --backup "$backup/telegram.db"
-if ($LASTEXITCODE) { throw 'Database backup failed' }
-if (Test-Path private-data/evidence) { Copy-Item -LiteralPath private-data/evidence -Destination "$backup/evidence" -Recurse }
 .\.venv-telegram\Scripts\python.exe verify-evidence.py
 ```
 
-Use configured paths if customized. To restore, keep the current data, copy backup
-files into a new private location, update the database and evidence paths in
-`.env.telegram`, run `verify-evidence.py`, and restart. Do not commit credentials,
-databases, evidence or backups; custom paths may need additional ignore rules.
-The commands above back up **only the owner's database and evidence**, not other
-users. Other users are stored under a `users/<numeric-user-id>/` directory alongside
-the configured owner's database; back up that entire directory securely and while
-the bot is stopped. A user's in-bot backup contains only that user's own database.
+The deployment scheduler retains up to seven daily local snapshots beside the membership ledger. These are not encrypted off-site backups. Keep separate protected copies and rehearse restoration. For payments, reconcile pending provider events and revoke web sessions as described in the operations guide.
 
-See [architecture](ARCHITECTURE.md), [migration report](MIGRATION_REPORT.md),
-[security](SECURITY.md), [UI guide](UI_UX_GUIDE.md), and
-[video analysis](VIDEO_FEATURE_ANALYSIS.md).
-#   T e l e g r a m _ M y s o c i a l a g e n t  
- 
+## Project files
+
+| File or directory | Role |
+| --- | --- |
+| `telegram_evidence.py` | Telegram bot UI, watchlist, case handling, routing, and startup |
+| `membership.py`, `member_panels.py` | Membership ledger, plans, user panels, and owner operations |
+| `billing.py` | Stars and Razorpay billing, reconciliation, receipts, and refunds |
+| `portal.py`, `portal.html` | Web account, checkout, policy, health, and webhook service |
+| `instagram_monitor.py`, `workers.py` | Instagram checks, notification dispatch, scheduled jobs, and backups |
+| `evidence_store.py`, `meta_workflow.py` | Local evidence storage and support draft preparation |
+| `settings.py` | Local configuration loading and sandbox credential loading |
+| `.env.telegram.example` | Safe configuration template with no active credentials |
+| `requirements-telegram.txt` | Pinned Python dependencies |
+| `setup.ps1`, `test-telegram.ps1` | Windows setup and project verification scripts |
+| `start-telegram.ps1`, `start-telegram-background.ps1` | Windows bot startup scripts |
+| `start-preview.ps1`, `ui/` | Isolated design preview only |
+| `docs/` | Operations, verification, and launch material |
+
+## Verification and launch readiness
+
+Install the declared dependencies with `setup.ps1`. Run the project verification script with `test-telegram.ps1`; `python -m pip check` can check installed dependency consistency. `provider_check.py` performs read-only provider diagnostics. `check_test_order.py` deliberately creates an unpaid Razorpay test order; use it only when that side effect is intended.
+
+Provider credentials being present does not mean a provider flow is production-ready. The launch checklist tracks remaining Meta account assignment, WhatsApp consent and delivery verification, Instagram messaging approval, Stars test flows, Razorpay capture/refund and webhook scenarios, policy review, backup and deployment checks, separate live-payment approval, and public-launch approval. Keep each feature disabled until its requirements are complete.
+
+## More documentation
+
+- [Deployment and operator guide](docs/OPERATIONS.md)
+- [Plans, prices, and launch checklist](docs/LAUNCH.md)
+- [Verification report](docs/VERIFICATION.md)
+- [Instagram launch materials](launch/README.md)
