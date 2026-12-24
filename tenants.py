@@ -129,18 +129,13 @@ class TenantManager:
             (int(amount_minor), currency, tenant_id),
         )
 
-    def format_branded_alert(self, tenant_id, message):
-        row = self.get(tenant_id)
-        lines = [f"[{row['brand_name']}]", message]
-        if row["footer"]:
-            lines.append(row["footer"])
-        return "\n".join(lines)
-
-    def sales_report(self, tenant_id=None):
+    def sales_report(self, tenant_id=None, owner_uid=None):
         if tenant_id:
             rows = [self.get(tenant_id)]
+            if owner_uid is not None and rows[0]["owner_uid"] != owner_uid:
+                raise Denied("Tenant access denied.")
         else:
-            rows = self.list_tenants()
+            rows = self.list_tenants(owner_uid)
         return [
             {
                 "tenant_id": r["tenant_id"],

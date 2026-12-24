@@ -7,7 +7,7 @@ import shutil
 
 from commands import COMMAND_MAP
 from i18n import t
-from membership import DAY, FIELDS, TIERS, Denied, date, now, trial_config
+from membership import DAY, FIELDS, TIERS, Denied, date, enabled, now, trial_config
 from northstar_cards import BLUE, Card
 from tenants import TenantManager
 from watches import watch_counts
@@ -51,6 +51,11 @@ Paid terms are fixed 30 or 365 days without automatic renewal. Quotas may restri
 
 No automatic renewal. Access expires at the end of the purchased term. Contact /paysupport with your receipt reference for cancellation, duplicate charges, failed delivery or refund review. Do not send card or banking details. Approved full refunds go to the original payment method and revoke the corresponding term. Mandatory consumer rights remain unaffected.""",
 }
+
+
+def simulation_enabled():
+    """Guided sandbox verification and demo data are never available in live mode."""
+    return os.getenv("PAYMENTS_MODE") == "test" or enabled("SIMULATOR_ENABLED")
 
 
 def wa_ready(uid):
@@ -249,6 +254,8 @@ class MemberPanels:
             )
             return True
         if action in ("redeem", "ticket", "interval", "discordset", "wa:number", "wa:verify", "custombot:request", "enterprise:request"):
+            if action in ("wa:number", "wa:verify") and not simulation_enabled():
+                raise Denied("Guided WhatsApp verification is sandbox-only. Contact /support for production setup.")
             state.clear()
             state["mode"] = action
             prompts = {
@@ -264,6 +271,9 @@ class MemberPanels:
             await show(prompts[action], BACK)
             return True
         if not action and mode in ("redeem", "ticket", "interval", "discordset", "wa:number", "wa:verify", "custombot:request", "enterprise:request"):
+            if mode in ("wa:number", "wa:verify") and not simulation_enabled():
+                state.clear()
+                raise Denied("Guided WhatsApp verification is sandbox-only. Contact /support for production setup.")
             if mode == "ticket":
                 if not 1 <= len(text) <= 800:
                     raise Denied("Send 1–800 characters.")
@@ -458,7 +468,7 @@ class MemberPanels:
             if action == "wpresence:toggle":
                 l.sql("UPDATE members SET wa_presence_optin=1-wa_presence_optin WHERE uid=?", (uid,))
                 user = l.member(uid)
-            sim_ok = os.getenv("PAYMENTS_MODE") == "test" or os.getenv("SIMULATOR_ENABLED", "").lower() == "true"
+            sim_ok = simulation_enabled()
             provider_ok = bool(os.getenv("WHATSAPP_PRESENCE_PROVIDER"))
             notice = ""
             if action in ("wpresence:sim:leave", "wpresence:sim:return"):
@@ -482,7 +492,10 @@ class MemberPanels:
             await show("\n".join(lines), buttons + [("Extras", "extras")] + BACK)
             return True
         if action in ("custombot", "enterprise", "custombot:demo", "tenant:sales") or action.startswith("tenant:toggle:"):
+            sim_ok = simulation_enabled()
             if action == "custombot:demo":
+                if not sim_ok:
+                    raise Denied("Sandbox tenant provisioning is unavailable outside test/simulator mode.")
                 self.tenants.provision("acme_watch", uid, "Acme Watch", "Basic", "sim-token-acme-0001", "AcmeWatchTestBot", uid, "Branded alerts by Acme")
                 self.tenants.provision("nord_alert", uid, "Nord Alert", "Enterprise", "sim-token-nord-0002", "NordAlertTestBot", uid + 1000, "Nord Enterprise Desk")
                 self.tenants.record_sale("acme_watch", 500, "USD_CENTS")
@@ -498,8 +511,10 @@ class MemberPanels:
                 title = "🏢 Enterprise Suite ($55/mo reference)"
                 desc = "Dedicated branded bot, isolated tenant storage/jobs and sales reporting. Contact required before provisioning."
             elif action == "tenant:sales":
+                if not sim_ok:
+                    raise Denied("Tenant sales reporting is unavailable outside test/simulator mode.")
                 title = "📊 Tenant Sales Report (Sandbox)"
-                reports = self.tenants.sales_report()
+                reports = self.tenants.sales_report(None if ui.allow_meta else uid)
                 desc = "\n".join(
                     f"• {r['brand_name']} ({r['tenant_id']}): {'Enabled' if r['enabled'] else 'Disabled'} · {r['sales_count']} sales · ${r['sales_amount']/100:.2f}"
                     for r in reports
@@ -514,9 +529,10 @@ class MemberPanels:
             buttons = [
                 ("Request Custom Bot", "custombot:request"),
                 ("Request Enterprise", "enterprise:request"),
+            ] + ([
                 ("Load 2 Sandbox Tenants", "custombot:demo"),
                 ("Tenant Sales Report", "tenant:sales"),
-            ] + [
+            ] if sim_ok else []) + [
                 (("Disable " if r["enabled"] else "Enable ") + r["tenant_id"], "tenant:toggle:" + r["tenant_id"])
                 for r in tenants[:4]
             ]
@@ -542,16 +558,17 @@ class MemberPanels:
             counts = dict(
                 sql(
                     """SELECT coalesce((SELECT tier FROM grants WHERE grants.uid=members.uid
-                AND void=0 AND start<=? AND stop>? ORDER BY tier='Premium' DESC LIMIT 1),'Basic'),count(*) FROM members GROUP BY 1""",
+                AND void=0 AND start<=? AND stop>? ORDER BY tier='Premium' DESC, tier='Pro' DESC, stop DESC LIMIT 1),'Basic'),count(*) FROM members GROUP BY 1""",
                     (now(), now()),
                 )
             )
             pending = sql("SELECT count(*) FROM queue WHERE done=0").fetchone()[0]
+            review = sql("SELECT count(*) FROM queue WHERE done=-1").fetchone()[0]
             health = "\n".join(f"{k} · {date(v)}" for k, v in sql("SELECT * FROM health"))
             await show(
                 f"MySocialAgent · Operations\n\n{members} registered · {active} active in 24h\n"
                 + " · ".join(f"{t} {counts.get(t, 0)}" for t in TIERS)
-                + f"\n{requests} updates · {checks} checks\n{pending} queued · {shutil.disk_usage(l.folder).free // 1048576} MiB free\n{health}",
+                + f"\n{requests} updates · {checks} checks\n{pending} queued · {review} awaiting review · {shutil.disk_usage(l.folder).free // 1048576} MiB free\n{health}",
                 [
                     (s, "ops:" + s.lower())
                     for s in (
@@ -562,6 +579,7 @@ class MemberPanels:
                         "Support",
                         "Broadcast",
                         "Payments",
+                        "Queue",
                         "Events",
                     )
                 ]
@@ -584,6 +602,33 @@ class MemberPanels:
         elif key == "save":
             l.configure(parts[2], list(map(int, text.split())))
             await show("Plan saved.", ADMIN)
+        elif key == "queue":
+            rows = sql(
+                "SELECT id,uid,kind,attempts,due,body FROM queue WHERE done=-1 ORDER BY id LIMIT 8"
+            ).fetchall()
+            lines = ["Delivery review · needs operator decision"]
+            buttons = []
+            for row in rows:
+                lines.append(
+                    f"#{row[0]} · uid {row[1]} · {row[2]} · {row[3]} attempts · {date(row[4])}\n{row[5][:120]}"
+                )
+                buttons.append((f"Retry #{row[0]}", f"ops:qretry:{row[0]}"))
+                buttons.append((f"Drop #{row[0]}", f"ops:qdrop:{row[0]}"))
+            if not rows:
+                lines.append("No deliveries awaiting review.")
+            await show("\n".join(lines), buttons + ADMIN, widths=(2,) * (len(buttons) // 2))
+        elif key in ("qretry", "qdrop"):
+            qid = int(parts[2])
+            update = (
+                "UPDATE queue SET done=0,attempts=0,due=? WHERE id=? AND done=-1"
+                if key == "qretry"
+                else "UPDATE queue SET done=2 WHERE id=? AND done=-1"
+            )
+            params = (now(), qid) if key == "qretry" else (qid,)
+            if not sql(update, params).rowcount:
+                raise Denied("Review item already handled.")
+            l.event("queue_" + key, qid)
+            await show("Queue item " + ("queued for retry." if key == "qretry" else "closed."), ADMIN)
         elif key in ("users", "support", "coupons", "referrals", "events", "payments"):
             page = int(parts[2]) if len(parts) > 2 else 0
             buttons = []

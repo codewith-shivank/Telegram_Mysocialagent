@@ -2,7 +2,7 @@
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>MySocialAgent · Membership</title>
 <style>
-*{box-sizing:border-box}body{margin:auto;background:#09151c;color:#f5f8fa;font:16px/1.55 system-ui;max-width:980px;padding:4vw}header{display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid #34505c;padding-bottom:20px}b,summary{color:#73e4be}h1{font:500 clamp(32px,5vw,56px)/1.1 Georgia;margin:50px 0 18px}input,button{font:inherit;padding:12px;border:1px solid #3c5962;border-radius:9px;margin:6px 0;color:inherit;background:#142831}button{background:#73e4be;color:#102127;font-weight:650;cursor:pointer}button:hover{background:white}#plans{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin:22px 0}article{border:1px solid #34505c;border-radius:14px;padding:22px;background:#10212b}article button{width:100%}p,pre{color:#c1d4dd}pre{white-space:pre-wrap;font:inherit}details{margin:30px 0}summary{cursor:pointer}#status{color:#ffcf92}input{max-width:100%}
+*{box-sizing:border-box}body{margin:auto;background:#09151c;color:#f5f8fa;font:16px/1.55 system-ui;max-width:980px;padding:4vw}header{display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid #34505c;padding-bottom:20px}b,summary{color:#73e4be}h1{font:500 clamp(32px,5vw,56px)/1.1 Georgia;margin:50px 0 18px}input,button{font:inherit;padding:12px;border:1px solid #3c5962;border-radius:9px;margin:6px 0;color:inherit;background:#142831}button{background:#73e4be;color:#102127;font-weight:650;cursor:pointer;transition:background .18s ease,transform .12s ease,opacity .18s ease}button:hover{background:white}button:active{transform:scale(.99)}button:disabled{opacity:.6;cursor:wait}#plans{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin:22px 0}article{border:1px solid #34505c;border-radius:14px;padding:22px;background:#10212b}article button{width:100%}p,pre{color:#c1d4dd}pre{white-space:pre-wrap;font:inherit}details{margin:30px 0}summary{cursor:pointer}#status{color:#ffcf92;transition:opacity .2s ease}#workspace{animation:fade .25s ease}input{max-width:100%}.spinner{display:inline-block;width:1em;height:1em;vertical-align:-.15em;border:2px solid currentColor;border-right-color:transparent;border-radius:50%;animation:spin .7s linear infinite;margin-right:.5em}@keyframes spin{to{transform:rotate(360deg)}}@keyframes fade{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}@media(prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:.01ms!important;transition-duration:.01ms!important}}
 </style>
 <header><strong>◈ &nbsp; MySocialAgent</strong><b>ENVIRONMENT · WEB</b></header>
 <main><h1 id="title">Your membership</h1>
@@ -15,20 +15,28 @@
 <h2>Web orders</h2><div id="orders"></div>
 <button id="refresh">Refresh</button> <button id="out">Sign out</button>
 </section>
-<p id="status" role="status"></p>
+<p id="status" role="status" aria-live="polite"><span class="spinner" id="loading" hidden aria-hidden="true"></span><span id="status-text"></span></p>
 <details><summary>Terms, privacy and refunds</summary><pre>POLICIES</pre></details></main>
 
 <script nonce="NONCE">
-const el=id=>document.getElementById(id), say=t=>el('status').textContent=t
-async function api(path,data={}){
- const response=await fetch('/'+path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)})
- const result=await response.json()
- if(!response.ok)throw Error(result.error||'Please try again.')
- return result
+const el=id=>document.getElementById(id), say=t=>{el('status-text').textContent=t}
+let pendingButton=null
+async function api(path,data={},button){
+ if(pendingButton)throw Error('Please wait for the current request.')
+ const spin=!!button
+ if(spin){pendingButton=button;button.disabled=true;el('loading').hidden=false;say('Working…')}
+ try{
+  const response=await fetch('/'+path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)})
+  const result=await response.json()
+  if(!response.ok)throw Error(result.error||'Please try again.')
+  return result
+ }finally{
+  if(spin){button.disabled=false;pendingButton=null;el('loading').hidden=true}
+ }
 }
 function append(parent,tag,t){const n=document.createElement(tag);n.textContent=t;parent.append(n);return n}
-async function refresh(){
- const a=await api('account')
+async function refresh(button){
+ const a=await api('account',{},button)
  el('login').hidden=true;el('workspace').hidden=false;el('title').textContent='Current plan · '+a.tier
  el('plans').replaceChildren();el('orders').replaceChildren()
  for(const p of a.plans){
@@ -36,12 +44,12 @@ async function refresh(){
   append(card,'h2',p.tier)
   append(card,'p',p.targets+' manual targets · '+p.cases+' cases · '+p.mib+' MiB')
   if(p.tier==='Basic')append(card,'b','Free at expiry')
-  else for(const d of [30,365])append(card,'button','₹'+p['inr'+d]+' / '+d+' days').onclick=()=>buy(p.tier,d)
+  else for(const d of [30,365])append(card,'button','₹'+p['inr'+d]+' / '+d+' days').onclick=e=>buy(p.tier,d,e.currentTarget)
  }
  if(!a.orders.length)append(el('orders'),'p','No web orders yet.')
  for(const r of a.orders)append(el('orders'),'p',r.ref+' · '+r.tier+' · ₹'+r.amount/100+' · '+r.status)
 }
-async function buy(tier,days){
+async function buy(tier,days,button){
  try{
   if(!el('agree').checked)return say('Read and accept the terms below first.')
   if(!window.Razorpay)await new Promise((resolve,reject)=>{
@@ -51,7 +59,7 @@ async function buy(tier,days){
    document.head.append(s)
   })
   say('Creating order…')
-  const {ref,...options}=await api('checkout',{tier,days,agree:true})
+  const {ref,...options}=await api('checkout',{tier,days,agree:true},button)
   options.handler=async data=>{
    try{say('Checking payment…');const result=await api('confirmation',{ref,...data});say('Order '+ref+' · '+result.status);await refresh()}
    catch(e){say('Check your receipts before retrying. Order '+ref)}
@@ -62,8 +70,8 @@ async function buy(tier,days){
   checkout.open()
  }catch(e){say(e.message)}
 }
-el('login').onsubmit=async e=>{e.preventDefault();try{await api('login',{code:el('code').value.trim()});el('code').value='';say('');await refresh()}catch(e){say(e.message)}}
-el('refresh').onclick=()=>refresh().catch(e=>say(e.message))
-el('out').onclick=()=>api('logout').finally(()=>location.reload())
+el('login').onsubmit=async e=>{e.preventDefault();try{await api('login',{code:el('code').value.trim()},e.submitter);el('code').value='';say('');await refresh()}catch(e){say(e.message)}}
+el('refresh').onclick=()=>refresh(el('refresh')).catch(e=>say(e.message))
+el('out').onclick=()=>api('logout',{},el('out')).finally(()=>location.reload())
 refresh().catch(()=>{})
 </script></html>

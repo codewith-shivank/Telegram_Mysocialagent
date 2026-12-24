@@ -6,7 +6,10 @@ import json
 import os
 import re
 import secrets
+import sys
+import traceback
 from collections import OrderedDict
+from html import escape
 from pathlib import Path
 
 import httpx
@@ -176,7 +179,7 @@ def create_app(ledger=None):
                 policies = "\n\n".join(POLICIES.values())
                 return HTMLResponse(
                     page.replace("NONCE", nonce)
-                    .replace("POLICIES", policies)
+                    .replace("POLICIES", escape(policies))
                     .replace("ENVIRONMENT", b.mode.upper()),
                     headers={
                         "Content-Security-Policy": f"default-src 'none'; script-src 'nonce-{nonce}' https://checkout.razorpay.com; frame-src https://*.razorpay.com; connect-src 'self' https://*.razorpay.com; style-src 'unsafe-inline'; img-src data: https://*.razorpay.com; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
@@ -251,8 +254,15 @@ def create_app(ledger=None):
             response = JSONResponse({"error": str(exc)}, 403)
         except (ValueError, KeyError, TypeError, AttributeError):
             response = JSONResponse({"error": "Invalid request"}, 400)
-        except Exception:
+        except Exception as exc:
             l.event("portal_error")
+            # Log only the exception type and source frames: exception text may embed secrets.
+            print(
+                "Portal error: " + type(exc).__name__,
+                *traceback.format_list(traceback.extract_tb(exc.__traceback__)),
+                file=sys.stderr,
+                flush=True,
+            )
             response = JSONResponse(
                 {"error": "Service unavailable. Check receipts before retrying."}, 503
             )
@@ -282,7 +292,7 @@ def create_app(ledger=None):
     return Starlette(
         routes=routes
         + [
-            Route("/", handle),
+            Route("/", handle, methods=["GET", "HEAD"]),
             Route("/privacy", handle),
             Route("/terms", handle),
             Route("/refund", handle),

@@ -2,7 +2,7 @@
 
 **16 December 2026 · Private build · Release blocked**
 
-The original 39 tests passed before changes. The expanded suite passed 57/57 locally on Windows, Python 3.15 and SQLite 3.53.4. Tests use isolated temporary databases, synthetic updates and transport fixtures. No customer was charged, messaged, granted membership or enrolled. No production poller was started. The main owner database passed a read-only integrity check.
+The original 39 tests passed before changes. An intermediate expanded suite passed 57/57 on Windows, Python 3.15 and SQLite 3.53.4. The current checked-out branch passes 96/96 offline tests in a clean Python environment. Tests use isolated temporary databases, synthetic updates and transport fixtures. No customer was charged, messaged, granted membership or enrolled. No production poller was started. The main owner database passed a read-only integrity check.
 
 ## Payment test report
 

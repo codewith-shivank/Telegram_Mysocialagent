@@ -13,7 +13,7 @@ import httpx
 from evidence_store import Store
 from i18n import t
 from instagram_monitor import InstagramMonitor
-from member_panels import wa_ready
+from member_panels import _wa_dest, wa_ready
 from membership import DAY, enabled, now
 from providers import run_provider_check
 from watches import (
@@ -177,7 +177,10 @@ async def scan(l, owner, *, simulator=None, now_fn=now, owner_db=None, owner_evi
         if not re.fullmatch(r"IG_ACCOUNT_[1-9]\d{0,15}", key):
             continue
         uid = int(key.split("_")[-1])
-        if uid == owner or not l.sql("SELECT 1 FROM members WHERE uid=?", (uid,)).fetchone():
+        if uid == owner:
+            continue
+        member = l.sql("SELECT blocked FROM members WHERE uid=?", (uid,)).fetchone()
+        if not member or member["blocked"]:
             continue
         if not enabled("PUBLIC_LAUNCH_APPROVED") and str(uid) not in os.getenv(
             "TESTER_IDS", ""
@@ -282,6 +285,7 @@ async def deliver(l, bot, owner, *, discord_sink=None, wa_sink=None):
     is_owner = uid == owner
     tag = row["tag"] or f"q:{row['id']}"
     ekey = tag.split(":", 1)[1] if ":" in tag and tag.startswith(("tg:", "dc:", "wa:")) else tag
+    dest = _wa_dest(uid, user) if kind == "wa" else _discord_dest(uid, user) if kind == "discord" else str(uid)
     done = 1
     try:
         if (
@@ -316,14 +320,12 @@ async def deliver(l, bot, owner, *, discord_sink=None, wa_sink=None):
         ):
             done = 2
         elif kind == "wa":
-            dest = user["wa_number"] or os.getenv(f"WHATSAPP_TO_{uid}", "")
             if wa_sink is not None:
                 ref = await wa_sink(uid, row["body"], dest)
             else:
                 ref = await whatsapp(uid, row["body"], to_number=dest)
             l.record_delivery(ekey, uid, "wa", dest, "accepted", provider_ref=str(ref or ""))
         elif kind == "discord":
-            dest = _discord_dest(uid, user)
             if discord_sink is not None:
                 await discord_sink(dest, row["body"])
             else:
@@ -337,13 +339,13 @@ async def deliver(l, bot, owner, *, discord_sink=None, wa_sink=None):
         # Ambiguous timeout: do not blindly resend external alerts; mark for review.
         done = -1
         if kind in ("wa", "discord", "alert", "owner_alert"):
-            l.record_delivery(ekey, uid, kind, str(uid), "timeout_review", error_code="timeout")
+            l.record_delivery(ekey, uid, kind, dest, "timeout_review", error_code="timeout")
         l.event("delivery_timeout_review", uid)
     except Exception as exc:
         done = -1 if row["attempts"] >= 5 else 0
         if kind in ("wa", "discord", "alert", "owner_alert"):
             l.record_delivery(
-                ekey, uid, kind, str(uid), "failed", error_code=type(exc).__name__[:40]
+                ekey, uid, kind, dest, "failed", error_code=type(exc).__name__[:40]
             )
         l.event("delivery_abandoned" if done else "delivery_retry", uid)
     l.sql(
@@ -365,8 +367,16 @@ def backup(folder, evidence, db):
     with tempfile.TemporaryDirectory(dir=root) as temp:
         stage = Path(temp) / "snapshot"
         stage.mkdir()
-        for source in [db, folder / "members.db", *folder.glob("users/*/telegram.db")]:
-            dest = stage / source.relative_to(folder)
+        jobs = [
+            (Path("owner/telegram.db"), db, evidence),
+            (Path("members.db"), folder / "members.db", None),
+        ]
+        for user_db in folder.glob("users/*/telegram.db"):
+            jobs.append(
+                (Path("users") / user_db.parent.name / "telegram.db", user_db, user_db.parent / "evidence")
+            )
+        for rel, source, files in jobs:
+            dest = stage / rel
             dest.parent.mkdir(parents=True, exist_ok=True)
             src = sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)
             out = sqlite3.connect(dest)
@@ -377,17 +387,15 @@ def backup(folder, evidence, db):
             finally:
                 src.close()
                 out.close()
-            if source.name == "members.db":
+            if files is None or not files.is_dir():
                 continue
-            files = evidence if source == db else source.parent / "evidence"
-            if files.is_dir():
-                if root.is_relative_to(files.resolve()):
-                    raise ValueError("Unsafe backup path")
-                for file in files.glob("*/*"):
-                    if file.is_file() and file.resolve().is_relative_to(files.resolve()):
-                        copy = dest.parent / "evidence" / file.relative_to(files)
-                        copy.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.copyfile(file, copy)
+            if root.is_relative_to(files.resolve()):
+                raise ValueError("Unsafe backup path")
+            for file in files.glob("*/*"):
+                if file.is_file() and file.resolve().is_relative_to(files.resolve()):
+                    copy = dest.parent / "evidence" / file.relative_to(files)
+                    copy.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(file, copy)
         stage.rename(target)
     for old in root.glob("daily-*"):
         if (
@@ -402,6 +410,7 @@ async def run_jobs(l, bot, owner, db, evidence, billing=None, *, simulator=None)
     async def payments():
         while True:
             try:
+                billing.crypto_expire()
                 await billing.follow_up()
             except Exception:
                 l.event("billing_worker_error")
@@ -412,7 +421,8 @@ async def run_jobs(l, bot, owner, db, evidence, billing=None, *, simulator=None)
             try:
                 l.reminders()
                 l.sql("DELETE FROM events WHERE at<?", (now() - 30 * DAY,))
-                l.sql("DELETE FROM queue WHERE done<>0 AND due<?", (now() - 7 * DAY,))
+                # Preserve done=-1 (ambiguous timeout / exhausted retries) for owner review.
+                l.sql("DELETE FROM queue WHERE done IN (1,2) AND due<?", (now() - 7 * DAY,))
                 await scan(l, owner, simulator=simulator, owner_db=db, owner_evidence=evidence)
                 l.sql("INSERT OR REPLACE INTO health VALUES('scheduler',?)", (now(),))
                 await asyncio.to_thread(backup, l.folder, evidence, db)
@@ -422,19 +432,22 @@ async def run_jobs(l, bot, owner, db, evidence, billing=None, *, simulator=None)
             await asyncio.sleep(60)
 
     async def dispatch():
+        clock = asyncio.get_running_loop().time
+        last_heartbeat = 0.0
         while True:
             try:
                 await deliver(l, bot, owner)
                 if (
-                    now() % 15 == 0
+                    clock() - last_heartbeat >= 15
                     or not l.sql("SELECT 1 FROM health WHERE name='dispatcher'").fetchone()
                 ):
                     l.sql("INSERT OR REPLACE INTO health VALUES('dispatcher',?)", (now(),))
+                    last_heartbeat = clock()
             except Exception:
                 l.event("queue_error")
             await asyncio.sleep(1)
 
     jobs = [routine(), dispatch()]
-    if billing and billing.razor:
+    if billing and (billing.razor or billing.crypto):
         jobs.append(payments())
     await asyncio.gather(*jobs)

@@ -29,6 +29,12 @@ Legend: **Local** (runs locally against SQLite/Telegram), **Simulated** (determi
 | WhatsApp number presence | Not supported | `providers.py`, `member_panels.py` | Simulated leave/return tests | Unavailable live / Simulated | Approved Meta/WhatsApp presence signal |
 | Trial (5d / 15 watches) & expiry pause/resume | Free Basic only | `membership.py`, `watches.py`, `workers.py` | Unit + simulated expiry/renewal tests | Local | — |
 | 20% referral commission & 6h bonus | Attribution only | `membership.py`, `billing.py`, `member_panels.py` | Unit + refund reversal tests | Local + Simulated | Payouts remain disabled |
-| Razorpay / Stars / Crypto adapter | Stars + Razorpay; no crypto | `billing.py`, `portal.py`, `portal.html` | Unit + sandbox checks | Local + Simulated (Crypto), Provider-verified (Razorpay test capture) | Razorpay sandbox refund & Stars test bot |
-| Custom Bot & Enterprise tenants | None | `tenants.py`, `member_panels.py` | 2-tenant isolation unit tests | Local + Simulated | Per-tenant live bot tokens |
-| Versioned repeatable migrations | `Store` v1–v4; `Ledger` unversioned | `evidence_store.py`, `membership.py` | Synthetic old-DB + repeat migration tests | Local | — |
+| Razorpay / Stars / Crypto adapter | Stars + Razorpay; no crypto | `billing.py`, `portal.py`, `portal.html` | Unit + unpaid Razorpay sandbox order | Local + Simulated (all three; no provider capture verified) | Razorpay sandbox capture/refund & Stars test bot |
+| Custom Bot & Enterprise tenants | None | `tenants.py`, `member_panels.py` | 2-tenant isolation unit tests | Local + Simulated (sandbox gated) | Per-tenant live bot tokens |
+| Versioned repeatable migrations | `Store` v1–v4; `Ledger` v1–v2 | `evidence_store.py`, `membership.py`, `watches.py` | Synthetic old-DB + repeat migration tests | Local | — |
+
+## Feature flag review (sandbox verification)
+
+`.env.telegram.example` keeps all release gates (`PUBLIC_LAUNCH_APPROVED`, `STARS_ENABLED`, `RAZORPAY_ENABLED`, `LIVE_PAYMENTS_APPROVED`, `PAYMENT_TESTS_APPROVED`, `IG_DM_ENABLED`, `INSTAGRAM_MONITOR_ENABLED`, `CRYPTO_ENABLED`, `SIMULATOR_ENABLED`, `TRIAL_ENABLED`) at `false` and `PAYMENTS_MODE=off`. Sandbox flags are enforced in code: `PAYMENTS_MODE=test` requires a directory literally named `sandbox` and private access, live mode requires all payment approvals, and `member_panels.simulation_enabled()` gates guided WhatsApp/tenant sandbox flows.
+
+`tests/test_feature_flags.py` enables the sandbox-only set in an isolated environment and exercises Stars offers, web sign-in code, invoice creation, crypto checkout plus signed paid/refund webhooks, web portal routes, linked Instagram Graph API checks, simulated provider checks, and WhatsApp delivery — all without external network calls. `tests/test_feature_flags.py` also dry-runs the public-launch Instagram DM webhook with mocked signatures and outbound transport. No live public-launch, external capture, or paid-delivery flag was enabled; those remain explicit operator approvals.

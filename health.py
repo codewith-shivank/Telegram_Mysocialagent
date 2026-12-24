@@ -9,7 +9,7 @@ from dotenv import load_dotenv
 
 
 def healthy():
-    load_dotenv(os.getenv("BOT_ENV_FILE", ".env.telegram"))
+    load_dotenv(os.getenv("BOT_ENV_FILE", ".env.telegram"), encoding="utf-8-sig")
     db = (
         Path(os.getenv("TELEGRAM_DATABASE_PATH", "private-data/telegram.db"))
         .resolve()

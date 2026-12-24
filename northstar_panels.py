@@ -22,7 +22,6 @@ from telegram import (
 from telegram.error import BadRequest
 
 from commands import (
-    COMMAND_MAP,
     OWNER_COMMANDS,
     PUBLIC_COMMANDS,
     command_guide_lines,
@@ -30,13 +29,35 @@ from commands import (
 )
 from i18n import LANGUAGES, normalize_lang, t
 from northstar_cards import AMBER, BLUE, GREEN, INK, RED, Card
-from watches import duration_str, watch_counts
+from watches import watch_counts
 
 TEMPLATE = (
     "TELEGRAM_BOT_TOKEN=\nTELEGRAM_ADMIN_ID=\n"
     "TELEGRAM_DATABASE_PATH=private-data/telegram.db\n"
     "EVIDENCE_DIRECTORY=private-data/evidence\nBOT_TIMEZONE=Asia/Kolkata"
 )
+
+
+def _truncate_html(text, limit):
+    """Shorten an HTML caption without cutting a tag, entity, or open formatting."""
+    if len(text) <= limit:
+        return text
+    cut = text[: limit - 1]
+    while True:
+        cut = re.sub(r"<[^>]*$", "", cut)
+        cut = re.sub(r"&[^;]*$", "", cut)
+        open_tags = []
+        for match in re.finditer(r"<(/?)([a-zA-Z][a-zA-Z0-9]*)\b[^>]*>", cut):
+            closing, tag = match.groups()
+            if closing:
+                if tag in open_tags:
+                    open_tags.remove(tag)
+            else:
+                open_tags.append(tag)
+        closing = "".join(f"</{tag}>" for tag in reversed(open_tags))
+        if len(cut) + len(closing) + 1 <= limit or not cut:
+            return cut + closing + "…"
+        cut = re.sub(r"(?:<[^>]+>|&[^;]+|[^<&])$", "", cut)
 
 
 def menu_commands(owner, selected=None, lang="en"):
@@ -289,8 +310,7 @@ class NorthstarPanels:
             + "\n/cmd · /plans · /mystatus · /support"
             + (" · /admin" if self.ui.allow_meta and self.ui.service else "")
         )
-        if len(caption) > 1020:
-            caption = caption[:1017] + "…"
+        caption = _truncate_html(caption, 980)
         await show(caption, buttons, card=card, animation_path=gif or None)
 
     async def handle(self, action, ctx, show):
@@ -341,6 +361,8 @@ class NorthstarPanels:
                 notice = "Defaults restored in draft. Save Changes to apply."
             elif action == "cfg:save":
                 try:
+                    if hasattr(self.ui, "typing"):
+                        await self.ui.typing(ctx, self.ui.admin)
                     await ctx.bot.set_my_commands(
                         menu_commands(self.ui.allow_meta, draft["commands"], lang),
                         scope=BotCommandScopeChat(self.ui.admin),
@@ -406,6 +428,8 @@ class NorthstarPanels:
             if action == "env:ping":
                 start = time.monotonic()
                 try:
+                    if hasattr(self.ui, "typing"):
+                        await self.ui.typing(ctx, self.ui.admin)
                     await ctx.bot.get_me()
                 except Exception:
                     notice = "Bot API ping failed. Check local credentials and network."

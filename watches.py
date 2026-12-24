@@ -331,12 +331,12 @@ def watch_counts(conn):
 def record_check_result(conn, wid, outcome, at_ts, latency_ms=None):
     """Apply provider outcome to watch state machine. Returns confirmed transition event dict or None."""
     row = conn.execute("SELECT * FROM watches WHERE id=?", (wid,)).fetchone()
-    if not row or row[20]:  # removed == 1
+    if not row:
         return None
-    # Unpack by column names using PRAGMA or tuple positions:
-    # Let's fetch as dict-like via description so position changes never break.
     cols = [d[0] for d in conn.execute("SELECT * FROM watches LIMIT 0").description]
     w = dict(zip(cols, row))
+    if w["removed"]:
+        return None
 
     state = outcome.state  # ACTIVE, UNAVAILABLE, UNKNOWN, UNSUPPORTED
     prev_confirmed = w["status"]

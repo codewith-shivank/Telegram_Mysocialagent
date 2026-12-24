@@ -518,8 +518,15 @@ class Ledger:
         targets, cases = ui.store.conn.execute(
             "SELECT (SELECT count(*) FROM monitors),(SELECT count(*) FROM cases)"
         ).fetchone()
-        # Include retained files after record deletion.
-        size = sum(f.stat().st_size for f in ui.store.root.glob("*/*") if f.is_file())
+        # Include retained files after record deletion; tolerate files removed concurrently.
+        size = 0
+        if ui.store.root.is_dir():
+            for f in ui.store.root.glob("*/*"):
+                try:
+                    if f.is_file():
+                        size += f.stat().st_size
+                except OSError:
+                    continue
         return targets, cases, size
 
     def check(self, ui, kind, value=None):
@@ -536,12 +543,13 @@ class Ledger:
         elif kind == "cases":
             used = ui.store.conn.execute("SELECT count(*) FROM cases").fetchone()[0]
         elif kind == "mib":
-            used = (self.usage(ui)[2] + value - 1) // 1048576
+            used = self.usage(ui)[2] + value
             if ui.store.conn.execute("SELECT count(*) FROM evidence").fetchone()[0] >= 5000:
                 raise Denied("Attachment count limit reached. Contact /help.")
         else:
             raise ValueError("Unknown quota")
-        if used >= plan[kind]:
+        exceeded = used > plan["mib"] * 1048576 if kind == "mib" else used >= plan[kind]
+        if exceeded:
             raise Denied(
                 f"{plan['tier']} limit reached for {kind}. Existing records remain available. See /plans."
             )

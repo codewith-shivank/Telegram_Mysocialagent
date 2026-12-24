@@ -34,6 +34,10 @@ For WhatsApp, verify control of the destination independently and set WHATSAPP_T
 
 IG_DM_ENABLED is off by default. After approval and Meta app review, set IG_DM_ACCOUNT, IG_DM_TOKEN, META_VERIFY_TOKEN, META_APP_SECRET, TELEGRAM_USERNAME and a supported INSTAGRAM_API_VERSION. Subscribe to inbound Instagram messages at /hooks/instagram. The handler checks the signature and recipient, ignores echoes, deduplicates message IDs and only answers MONITOR received within the past hour. It also requires public launch approval.
 
+WhatsApp template delivery statuses can be posted to /hooks/whatsapp with the same META_APP_SECRET X-Hub-Signature-256 header and a whatsapp_business_account payload; verified sent/delivered/read/failed statuses update delivery_log and are deduplicated. The guided 6-digit /waconnect verification code and the sandbox Custom Bot/Enterprise demo and tenant sales screens are restricted to test mode or SIMULATOR_ENABLED=true; in production, verify phone ownership out of band before enabling WhatsApp alerts.
+
+The optional crypto adapter is disabled by default and only operates with PAYMENTS_MODE=test and CRYPTO_ENABLED=true. It exposes /crypto/checkout and signed /hooks/crypto (X-Crypto-Signature with CRYPTO_WEBHOOK_SECRET) for simulated USDC invoices; it never issues live transactions.
+
 ## Containers, recovery and scaling
 
 Use Linux Docker Compose with one bot, one portal and a shared local volume. For a fresh private deployment verify all paths are relative to private-data or under /srv/bot/private-data. Compose reads .env.telegram. Supply secrets through the deployment environment or a protected env_file. The untracked RazorKeys directory is excluded from the image and must be provisioned separately in test containers. Run `docker compose build` and `docker compose up -d` on an approved host. Inspect health with `docker compose ps`. The portal binds to host loopback. Never run the host poller simultaneously. Mounting a new volume does not migrate Windows data.
