@@ -9,7 +9,7 @@ from dotenv import load_dotenv
 
 
 def main():
-    load_dotenv(".env.telegram")
+    load_dotenv(os.getenv("BOT_ENV_FILE", ".env.telegram"), encoding="utf-8-sig")
     db = Path(os.getenv("TELEGRAM_DATABASE_PATH", "private-data/telegram.db")).resolve()
     root = Path(os.getenv("EVIDENCE_DIRECTORY", "private-data/evidence")).resolve()
     conn = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)

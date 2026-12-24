@@ -6,7 +6,7 @@ import re
 import socket
 import time
 from dataclasses import dataclass
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import httpx
 
@@ -92,27 +92,35 @@ async def resolve_and_validate_host(hostname, port, resolver=None):
 
 
 class SafePinnedTransport(httpx.AsyncHTTPTransport):
-    """Connects only to pre-validated IP addresses to prevent DNS rebinding."""
+    """Connects only to pre-validated IP addresses for both HTTP and HTTPS.
+
+    The URL host is replaced by the validated IP while ``Host`` and TLS SNI/certificate
+    verification keep the original hostname, so DNS cannot be re-resolved after validation.
+    """
 
     def __init__(self, validated_ip, **kwargs):
         super().__init__(**kwargs)
         self.validated_ip = validated_ip
 
     async def handle_async_request(self, request):
-        # For HTTP, rewrite URL host to the pinned IP while keeping Host header;
-        # for HTTPS, keep SNI via extensions while connecting socket to pinned IP where supported.
-        if request.url.scheme == "http":
-            host_header = request.headers.get("host") or request.url.netloc.decode("ascii")
-            request.headers["host"] = host_header
-            ip_host = f"[{self.validated_ip}]" if ":" in self.validated_ip else self.validated_ip
-            request.url = request.url.copy_with(host=ip_host)
+        host = request.url.host
+        if isinstance(host, bytes):
+            host = host.decode("ascii")
+        host_header = request.headers.get("host") or request.url.netloc.decode("ascii")
+        request.headers["host"] = host_header
+        ip_host = f"[{self.validated_ip}]" if ":" in self.validated_ip else self.validated_ip
+        request.url = request.url.copy_with(host=ip_host)
+        if request.url.scheme == "https":
+            extensions = dict(request.extensions or {})
+            extensions["sni_hostname"] = host
+            request.extensions = extensions
         return await super().handle_async_request(request)
 
 
 async def check_public_web(url, *, transport=None, resolver=None):
     """SSRF-safe HTTP(S) check with per-hop DNS/IP validation, redirect/size limits."""
     current = url
-    for hop in range(MAX_REDIRECTS + 1):
+    for _ in range(MAX_REDIRECTS + 1):
         u = urlsplit(current)
         if u.scheme not in ("http", "https") or not u.hostname or u.username is not None:
             return ProviderOutcome("UNKNOWN", reason="invalid_url")
@@ -188,18 +196,43 @@ async def check_public_web(url, *, transport=None, resolver=None):
     return ProviderOutcome("UNKNOWN", reason="too_many_redirects")
 
 
-async def check_reddit_post(url, *, transport=None):
-    """Official public Reddit JSON inspection separating mod removal from throttling/errors."""
-    u = urlsplit(url)
-    path = u.path.rstrip("/")
+async def check_reddit_post(url, *, transport=None, resolver=None):
+    """Official public Reddit JSON inspection separating mod removal from throttling/errors.
+
+    Redirects are followed manually with per-hop DNS/IP validation when using the real
+    network transport, so a Reddit redirect cannot reach an internal address.
+    """
+    current = urlsplit(url)
+    path = current.path.rstrip("/")
     if not path.endswith(".json"):
         path += ".json"
-    api_url = f"https://www.reddit.com{path}"
-    try:
-        async with httpx.AsyncClient(
-            timeout=REQUEST_TIMEOUT, follow_redirects=True, trust_env=False, transport=transport
-        ) as client:
-            r = await client.get(api_url, headers={"User-Agent": "MySocialAgentWatch/1.0"})
+    current = urlunsplit(("https", "www.reddit.com", path, "", ""))
+    for _ in range(MAX_REDIRECTS + 1):
+        hop_transport = transport
+        if hop_transport is None:
+            u = urlsplit(current)
+            if u.scheme not in ("http", "https") or not u.hostname or u.username is not None:
+                return ProviderOutcome("UNKNOWN", reason="invalid_url")
+            try:
+                ips = await resolve_and_validate_host(
+                    u.hostname, u.port or (443 if u.scheme == "https" else 80), resolver=resolver
+                )
+            except (ValueError, OSError):
+                return ProviderOutcome("UNKNOWN", reason="blocked_or_unresolvable_host")
+            hop_transport = SafePinnedTransport(ips[0])
+        try:
+            async with httpx.AsyncClient(
+                timeout=REQUEST_TIMEOUT, follow_redirects=False, trust_env=False, transport=hop_transport
+            ) as client:
+                r = await client.get(current, headers={"User-Agent": "MySocialAgentWatch/1.0"})
+        except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError):
+            return ProviderOutcome("UNKNOWN", reason="reddit_unavailable")
+        finally:
+            if transport is None:
+                await hop_transport.aclose()
+        if 300 <= r.status_code < 400 and r.headers.get("location"):
+            current = urljoin(current, r.headers["location"])
+            continue
         if r.status_code == 404:
             return ProviderOutcome("UNAVAILABLE", definitive=False, reason="reddit_404", evidence="HTTP 404")
         if r.status_code in (401, 403, 429) or r.status_code >= 500:
@@ -209,8 +242,13 @@ async def check_reddit_post(url, *, transport=None):
                 reason=f"reddit_http_{r.status_code}",
                 retry_after=int(ra) if ra and ra.isdigit() else None,
             )
-        data = r.json()
-        post = data[0]["data"]["children"][0]["data"]
+        if r.status_code != 200:
+            return ProviderOutcome("UNKNOWN", reason=f"reddit_http_{r.status_code}")
+        try:
+            data = r.json()
+            post = data[0]["data"]["children"][0]["data"]
+        except (ValueError, KeyError, IndexError, TypeError):
+            return ProviderOutcome("UNKNOWN", reason="reddit_unavailable")
         cat = post.get("removed_by_category")
         if cat:
             return ProviderOutcome(
@@ -222,8 +260,7 @@ async def check_reddit_post(url, *, transport=None):
         if post.get("selftext") in ("[removed]", "[deleted]") or post.get("author") == "[deleted]":
             return ProviderOutcome("UNAVAILABLE", definitive=True, reason="reddit_deleted", evidence="deleted")
         return ProviderOutcome("ACTIVE", reason="reddit_ok", evidence="present")
-    except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError):
-        return ProviderOutcome("UNKNOWN", reason="reddit_unavailable")
+    return ProviderOutcome("UNKNOWN", reason="too_many_redirects")
 
 
 async def check_youtube(url, target_type, api_key, *, transport=None):
@@ -279,20 +316,14 @@ def platform_capabilities(platform, target_type, env=None):
         if target_type in ("post", "reel"):
             return False, "Requires owned media permission via Instagram Graph API"
         if env.get("INSTAGRAM_ACCESS_TOKEN"):
-            return True, "Authorized Instagram professional profile Graph API"
+            return True, "Authorized Instagram professional profile Graph API (linked account only)"
         return False, "Requires authorized Instagram API token"
     if platform == "facebook":
-        if env.get("FACEBOOK_ACCESS_TOKEN") or env.get("INSTAGRAM_ACCESS_TOKEN"):
-            return True, "Requires authorized Meta Page permission"
-        return False, "Requires Meta Page token with pages_read_engagement"
+        return False, "Requires an official Facebook Pages API check adapter"
     if platform == "tiktok":
-        if env.get("TIKTOK_ACCESS_TOKEN"):
-            return True, "Approved TikTok API access"
-        return False, "Requires approved TikTok API credentials"
+        return False, "Requires an official TikTok API check adapter"
     if platform == "whatsapp_presence":
-        if env.get("WHATSAPP_PRESENCE_PROVIDER"):
-            return True, "Approved WhatsApp presence provider"
-        return False, "Live WhatsApp number presence is unavailable (simulation only)"
+        return False, "Live WhatsApp number presence requires an approved provider adapter (simulation only)"
     return False, "Unsupported platform"
 
 
@@ -318,6 +349,15 @@ class SimulatedProvider:
         return ProviderOutcome("ACTIVE", reason="sim_active")
 
 
+def _instagram_handle(url):
+    """Extract the profile handle from a stored Instagram watch source."""
+    u = urlsplit(url or "")
+    seg = u.path.strip("/").split("/")[0].lstrip("@").lower()
+    if u.scheme in ("http", "https") and re.fullmatch(r"[a-z0-9._]{1,30}", seg):
+        return seg
+    return ""
+
+
 async def run_provider_check(watch, *, simulator=None, env=None, web_transport=None, resolver=None):
     """Dispatch check to simulator or verified official provider interface."""
     started = time.monotonic()
@@ -334,11 +374,12 @@ async def run_provider_check(watch, *, simulator=None, env=None, web_transport=N
     if platform == "web":
         outcome = await check_public_web(url, transport=web_transport, resolver=resolver)
     elif platform == "reddit":
-        outcome = await check_reddit_post(url, transport=web_transport)
+        outcome = await check_reddit_post(url, transport=web_transport, resolver=resolver)
     elif platform == "youtube":
         outcome = await check_youtube(url, target_type, env.get("YOUTUBE_API_KEY", ""), transport=web_transport)
     elif platform == "instagram" and target_type == "profile" and env.get("INSTAGRAM_ACCESS_TOKEN"):
-        # Uses official Graph API only when authorized token is configured
+        # Official Graph API checks only the single professional account behind the token.
+        expected = _instagram_handle(url)
         token = env["INSTAGRAM_ACCESS_TOKEN"]
         ver = env.get("INSTAGRAM_API_VERSION", "v24.0")
         fb_id = env.get("INSTAGRAM_FACEBOOK_IG_ID", "")
@@ -347,12 +388,23 @@ async def run_provider_check(watch, *, simulator=None, env=None, web_transport=N
             async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT, trust_env=False, transport=web_transport) as c:
                 r = await c.get(endpoint, params={"fields": "id,username,followers_count,follows_count,media_count"}, headers={"Authorization": "Bearer " + token})
             if r.status_code == 200:
-                outcome = ProviderOutcome("ACTIVE", reason="ig_graph_ok", counts=r.json())
+                data = r.json()
+                username = str(data.get("username") or "").lower()
+                if not expected or not str(data.get("id", "")).isdigit():
+                    outcome = ProviderOutcome("UNSUPPORTED", reason="instagram_target_unrecognized")
+                elif username != expected:
+                    outcome = ProviderOutcome(
+                        "UNSUPPORTED",
+                        reason="instagram_target_not_authorized",
+                        evidence=f"Token authorizes @{username or 'unknown'} only",
+                    )
+                else:
+                    outcome = ProviderOutcome("ACTIVE", reason="ig_graph_ok", counts=data)
             elif r.status_code in (400, 401, 403, 429) or r.status_code >= 500:
                 outcome = ProviderOutcome("UNKNOWN", reason=f"ig_http_{r.status_code}")
             else:
                 outcome = ProviderOutcome("UNKNOWN", reason="ig_unknown")
-        except httpx.HTTPError:
+        except (httpx.HTTPError, ValueError, TypeError):
             outcome = ProviderOutcome("UNKNOWN", reason="ig_network_error")
     else:
         _, reason = platform_capabilities(platform, target_type, env)

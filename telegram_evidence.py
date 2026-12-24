@@ -21,17 +21,18 @@ from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.constants import ChatAction
 from telegram.ext import Application, TypeHandler
 
 from billing import Billing
 from commands import resolve_command
 from evidence_store import FIELDS, LIMIT, OPTIONAL, Store, normalized, validate
-from i18n import normalize_lang, t
+from i18n import t
 from instagram_monitor import InstagramMonitor
-from member_panels import COMMANDS, MemberPanels
+from member_panels import MemberPanels
 from membership import Denied, Ledger, enabled, now as ledger_now, trial_config
 from meta_workflow import MetaWorkflow
-from northstar_panels import OWNER_COMMANDS, NorthstarPanels
+from northstar_panels import NorthstarPanels
 from providers import platform_capabilities, run_provider_check
 from settings import load_settings
 from watches import (
@@ -131,6 +132,13 @@ class Interface:
         self.started = time.monotonic()
         self.panels = NorthstarPanels(self)
 
+    async def typing(self, ctx, chat_id):
+        """Best-effort Telegram typing indicator for slow operations."""
+        try:
+            await ctx.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
+        except Exception:  # noqa: BLE001 - visual feedback must never break a command
+            pass
+
     async def error(self, update, ctx):
         # Never log exception text: transport errors may embed credential URLs.
         if self.service:
@@ -158,19 +166,20 @@ class Interface:
         msg = update.effective_message
         if not msg:
             return
+        chat_id = update.effective_chat.id
         lang = self.panels.lang()
         action = ""
         unknown_cmd = ""
         value = (msg.text or "").strip() if not q else ""
         if q:
-            api_ms = round((time.monotonic() - now_mono) * 1000)
             stamp, _, action = (q.data or "").partition("|")
             if stamp != state.get("stamp") or (
                 getattr(self, "service", None) and action not in state.get("allowed", ())
             ):
                 await q.answer(t(lang, "expired_button"))
                 return
-            await q.answer()
+            slow = action.startswith(("wchk:", "igcheck", "export", "backupdb"))
+            await q.answer("Working…" if slow else None)
         elif value.startswith("/"):
             command = value.split(maxsplit=1)[0].partition("@")[0].lower()
             action, known = resolve_command(command[1:], self.allow_meta)
@@ -227,13 +236,20 @@ class Interface:
                 trial_note = state.pop("_trial_notice", "")
                 state.clear()
                 combined = "\n".join(x for x in (notice, trial_note) if x)
+                elapsed_ms = round((time.monotonic() - now_mono) * 1000) if q else None
                 await self.panels.monitor(
-                    update.effective_user, show, combined, api_ms if q else None
+                    update.effective_user, show, combined, elapsed_ms
                 )
 
             def _watch_dict(row):
                 cols = [d[0] for d in self.store.conn.execute("SELECT * FROM watches LIMIT 0").description]
                 return dict(zip(cols, row))
+
+            def _watch(wid):
+                row = get_watch(self.store.conn, wid)
+                if not row:
+                    raise ValueError("Watch unavailable.")
+                return _watch_dict(row)
 
             def _effective_interval():
                 if self.allow_meta:
@@ -389,6 +405,7 @@ class Interface:
                     [("Refresh", "status"), ("Logs", "logs"), ("Home", "home")],
                 )
             elif action == "backupdb":
+                await self.typing(ctx, chat_id)
                 backup = sqlite3.connect(":memory:")
                 try:
                     self.store.conn.backup(backup)
@@ -480,8 +497,9 @@ class Interface:
             elif action.startswith("wd:"):
                 await _show_watch_detail(int(action.split(":")[1]))
             elif action.startswith("wchk:"):
+                await self.typing(ctx, chat_id)
                 wid = int(action.split(":")[1])
-                w = _watch_dict(get_watch(self.store.conn, wid))
+                w = _watch(wid)
                 now_ts = ledger_now()
                 if w["next_due"] and now_ts < w["next_due"]:
                     await _show_watch_detail(
@@ -501,7 +519,7 @@ class Interface:
                 await _show_watch_detail(wid, "⏸ Watch paused." if paused else "▶ Watch resumed.")
             elif action.startswith("wrem:"):
                 wid = int(action.split(":")[1])
-                w = _watch_dict(get_watch(self.store.conn, wid))
+                w = _watch(wid)
                 await show(
                     t(lang, "remove_confirm", wid=wid, label=w["display_label"]),
                     [(t(lang, "btn_confirm"), f"wremok:{wid}"), (t(lang, "btn_cancel"), f"wd:{wid}")],
@@ -514,7 +532,7 @@ class Interface:
                 _, kind, target = action.split(":", 2)
                 if kind == "w":
                     wid = int(target)
-                    w = _watch_dict(get_watch(self.store.conn, wid))
+                    w = _watch(wid)
                     await show(
                         t(lang, "remove_confirm", wid=wid, label=w["display_label"]),
                         [(t(lang, "btn_confirm"), f"wremok:{wid}"), (t(lang, "btn_cancel"), "monitor")],
@@ -611,6 +629,7 @@ class Interface:
                     ],
                 )
             elif action == "igcheck" and self.allow_linked_instagram:
+                await self.typing(ctx, chat_id)
                 result, _ = await self.instagram.check()
                 if self.service and result in ("OK", "UNKNOWN"):
                     self.service.l.sql(
@@ -794,6 +813,7 @@ class Interface:
                     state.clear()
                     await show("Case record deleted; evidence files remain on disk.", self.home)
                 elif action in ("exportzip", "exportpdf"):
+                    await self.typing(ctx, chat_id)
                     if state.get("draft_cid") != cid:
                         state["draft"] = self.store.draft(cid, self.zone)
                         state["draft_cid"] = cid
@@ -840,6 +860,7 @@ class Interface:
                     state.pop("draft_cid", None)
                     await show("Status saved.", detail())
                 elif action in ("exportjson", "exportcsv"):
+                    await self.typing(ctx, chat_id)
                     fields = self.store.fields(cid)
                     evidence = self.store.conn.execute(
                         "SELECT name,received,bytes,sha256 FROM evidence WHERE cid=? ORDER BY rowid",
@@ -896,6 +917,7 @@ class Interface:
                         state["draft_cid"] = cid
                     draft = state["draft"]
                     if action == "export":
+                        await self.typing(ctx, chat_id)
                         await msg.reply_document(draft.encode("utf-8"), filename=f"case-{cid}.txt")
                         await show("TXT delivered.", detail())
                     else:
@@ -980,8 +1002,8 @@ class Interface:
                         if value.startswith(("http://", "https://")):
                             normalized(value)
                         name, data = "note.txt", value.encode()
-                    if self.service:
-                        self.service.l.check(self, "mib", len(data))
+                        if self.service:
+                            self.service.l.check(self, "mib", len(data))
                     self.store.attach(cid, name, data)
                     state.pop("draft_cid", None)
                     state.pop("mode", None)
@@ -990,6 +1012,11 @@ class Interface:
                     await home()
         except Denied as error:
             await msg.reply_text(str(error))
+        except sqlite3.OperationalError:
+            self.panels.event("ERR", "Database temporarily unavailable")
+            await msg.reply_text(
+                "Storage is temporarily busy or unavailable. Try again in a moment; use /cancel to exit."
+            )
         except (ValueError, IndexError):
             await msg.reply_text(
                 "Invalid input. Check the field, filename, size or format and try again. Use /cancel to exit."
@@ -1006,6 +1033,22 @@ class PublicRouter:
         self.users = OrderedDict()
         self.service = None
         self.global_window = deque()
+        self.inflight = {}
+        self.evicted = []
+
+    def pin(self, uid):
+        self.inflight[uid] = self.inflight.get(uid, 0) + 1
+
+    def unpin(self, uid):
+        remaining = self.inflight.get(uid, 0) - 1
+        if remaining > 0:
+            self.inflight[uid] = remaining
+            return
+        self.inflight.pop(uid, None)
+        for entry in list(self.evicted):
+            if entry[0] == uid:
+                self.evicted.remove(entry)
+                entry[1].store.conn.close()
 
     def connect(self, ledger):
         self.service = MemberPanels(ledger, self.admin_ui.admin, self.user_interface)
@@ -1021,8 +1064,13 @@ class PublicRouter:
             self.users.move_to_end(uid)
             return self.users[uid]
         if len(self.users) >= 64:
-            _, old = self.users.popitem(last=False)
-            old.store.conn.close()
+            # Never evict a workspace whose connection is in use by an in-flight callback.
+            for candidate, old in self.users.items():
+                if self.inflight.get(candidate, 0):
+                    continue
+                del self.users[candidate]
+                old.store.conn.close()
+                break
         user_dir = self.base / str(uid)
         store = Store(user_dir / "telegram.db", user_dir / "evidence")
         ui = Interface(store, uid, self.zone, allow_linked_instagram=False, allow_meta=False)
@@ -1105,12 +1153,20 @@ class PublicRouter:
             if not owner:
                 ui.instagram = linked(l, uid, ui.store)
                 ui.allow_linked_instagram = ui.instagram.enabled
-        await self.user_interface(user.id).handle(update, ctx)
+        self.pin(user.id)
+        try:
+            await self.user_interface(user.id).handle(update, ctx)
+        finally:
+            self.unpin(user.id)
 
     def close(self):
         for ui in self.users.values():
             ui.store.conn.close()
+        for _, ui in self.evicted:
+            ui.store.conn.close()
         self.users.clear()
+        self.evicted.clear()
+        self.inflight.clear()
 
 
 def _prepare_store(args):
@@ -1233,7 +1289,11 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except Exception:  # noqa: BLE001 - prevent credential-bearing errors at the CLI boundary
-        raise SystemExit(
-            "Startup or polling failed. Check local configuration, database and connection."
-        ) from None
+    except Exception as exc:  # noqa: BLE001 - never print credential-bearing exception text
+        print(
+            "Startup or polling failed (" + type(exc).__name__ + "). "
+            "Check local configuration, database and connection.",
+            file=sys.stderr,
+            flush=True,
+        )
+        raise SystemExit(1) from None

@@ -14,8 +14,7 @@ The bot remains in private mode. Public launch and payments were left disabled.
 | Startup error log | Clear |
 | Dependency check | Passed |
 | Health check | Passed |
-| Core offline suite | 62 passed |
-| Isolated reliability suite | 107 passed |
+| Core + reliability offline suite | 96 passed (current branch, `python -m unittest discover -s tests`) |
 | Public launch | Disabled |
 | Razorpay | Disabled |
 | Telegram Stars | Disabled |
@@ -35,4 +34,4 @@ The bot remains in private mode. Public launch and payments were left disabled.
 
 Provider sandbox evidence, HTTPS portal deployment, encrypted off-site backup and restore, process supervision, alerting, policy approval, a clean release commit, and explicit public/live-payment approvals remain outstanding. Keep the current private configuration until those gates are complete.
 
-The feature-comparison tests still contain five failures caused by test assumptions around Telegram `copy_text` rendering, rapid callback rate limits and edited callback messages. They are recorded separately from the core release result and were not used to claim production readiness. The core application suite passes 62 tests after the hardening changes.
+Earlier feature-comparison test assumptions around Telegram `copy_text` rendering, rapid callback rate limits and edited callback messages were resolved. The checked-out branch passes all 96 offline tests. Provider sandbox, HTTPS portal, encrypted off-site backup and restore, process supervision, alerting and public/live approvals remain outside the offline suite and are still release gates.

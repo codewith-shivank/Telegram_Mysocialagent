@@ -123,8 +123,11 @@ During private release, the bot ignores group commands and serves the owner and 
 | `/login`, `/logout` | Authenticated web session operations |
 | `/account` | Plan, price, and receipt data for the signed-in account |
 | `/checkout`, `/confirmation` | Razorpay checkout lifecycle |
+| `/crypto/checkout` | Sandbox-only simulated USDC invoice adapter (`CRYPTO_ENABLED`, `PAYMENTS_MODE=test`) |
 | `/hooks/razorpay` | Signed payment and refund webhook processing |
+| `/hooks/crypto` | Signed sandbox crypto payment/refund webhook |
 | `/hooks/instagram` | Optional verified Instagram messaging webhook |
+| `/hooks/whatsapp` | Optional signed Meta WhatsApp delivery-status webhook |
 
 When Razorpay is enabled, request `/webcode` in private chat and enter it on the separate HTTPS portal within two minutes. Sessions use secure, HTTP-only, same-site cookies with a 30-minute lifetime. The account and checkout routes are closed when Razorpay is disabled. See [docs/OPERATIONS.md](docs/OPERATIONS.md).
 
@@ -154,7 +157,7 @@ Optional inbound Instagram message handling is disabled by default and requires 
 
 Optional WhatsApp template alerts require a Meta-approved template, WhatsApp access token and phone-number ID, destination in international digits without `+`, configured language, an eligible plan, and explicit member opt-in. The sender reports API acceptance; delivery and read status need independent confirmation. Verify consent and opt-out handling before launch. Provider messaging charges may apply.
 
-**Owner limitation** — [the member scanner](workers.py) skips the owner. The [owner monitor](instagram_monitor.py) sends linked Instagram changes through Telegram only. A WhatsApp recipient mapping for the owner alone cannot enable those alerts. Eligible members can opt in under `/notifications` after setup. This integration sends profile changes and does not monitor whether phone numbers are registered on WhatsApp.
+**Owner limitation** — [the member scanner](workers.py) skips the owner's scheduled watch workspace; the [owner monitor](instagram_monitor.py) checks the owner's linked professional account and routes changes through `enqueue_owner_instagram_alert()` in `workers.py`. That path queues Telegram alerts by default and also queues Discord or WhatsApp only if the owner explicitly enabled those channels with a verified destination. A `WHATSAPP_TO_<owner>` mapping alone cannot enable delivery without opt-in and verification. Eligible members can opt in under `/notifications` after setup. This integration sends profile changes and does not monitor whether phone numbers are registered on WhatsApp.
 
 ## Install and run on Windows
 

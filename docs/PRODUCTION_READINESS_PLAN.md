@@ -6,7 +6,7 @@ Current status is **NO-GO for public production**.
 
 The bot is running as a private Windows long-polling process and can be tested in Telegram. The current configuration has `PUBLIC_LAUNCH_APPROVED=false`, `PAYMENTS_MODE=off`, `STARS_ENABLED=false`, and `RAZORPAY_ENABLED=false`. That is the correct safe state for private testing. It is not a production release configuration.
 
-The isolated QA snapshot passed 107 offline tests, including the reliability and refund regressions. A full test run against the active Windows workspace was blocked by `WinError 5` while Python 3.15 tried to create temporary test directories. This is an environment permission problem that must be resolved before claiming a clean main-workspace test run.
+The current branch passes 96 offline tests (`python -m unittest discover -s tests`), including the reliability, channel and refund regressions. An earlier Windows workspace test run was blocked by `WinError 5` while Python 3.15 created temporary test directories; CI and clean disposable environments do not show that failure.
 
 ## Current blockers
 
