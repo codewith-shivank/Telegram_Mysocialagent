@@ -144,11 +144,11 @@ class MemberPanels:
             )
             if t_days > 0:
                 lines.append(f"\nSandbox trial policy: {t_days} days · {t_watches} eligible IG/TikTok/FB watches (one-time).")
-            buttons = [("💎 Plans & Renewal", "plans"), ("🎯 My Targets", "monitor")]
+            buttons = [("Plans & Renewal", "plans"), ("My Targets", "monitor")]
             if self.billing and self.billing.stars:
-                buttons.append(("⭐ Buy with Stars", "offers"))
+                buttons.append(("Buy with Stars", "offers"))
             if self.billing and self.billing.razor:
-                buttons.append(("🔑 Web login code", "webcode"))
+                buttons.append(("Web login code", "webcode"))
             await show("\n".join(lines), buttons + BACK, widths=(2, 2))
             return True
         if action == "plans":
@@ -524,7 +524,7 @@ class MemberPanels:
             elif action == "tenant:sales":
                 if not sim_ok:
                     raise Denied("Tenant sales reporting is unavailable outside test/simulator mode.")
-                title = "📊 Tenant Sales Report (Sandbox)"
+                title = "Tenant Sales Report (Sandbox)"
                 reports = self.tenants.sales_report(None if ui.allow_meta else uid)
                 desc = "\n".join(
                     f"• {r['brand_name']} ({r['tenant_id']}): {'Enabled' if r['enabled'] else 'Disabled'} · {r['sales_count']} sales · ${r['sales_amount']/100:.2f}"

@@ -1,10 +1,10 @@
-"""In-memory Telegram photo headers using the palette in ui/monitor.html."""
+"""In-memory Telegram photo headers. Palette and rules: docs/DESIGN.md."""
 from dataclasses import dataclass
 from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
+from PIL import Image, ImageDraw, ImageFont
 
 INK, MUTED, BLUE = "#EDF1F4", "#A7B4BF", "#A4CAF6"
 EDGE, BUTTON = "#26313C", "#1A222B"
@@ -45,22 +45,9 @@ class Card:
 
     def render(self):
         height = 516 if self.stats else 228
-        top, bottom = (13, 17, 23), (7, 10, 14)
-        gradient = Image.linear_gradient("L").resize((900, height))
-        image = Image.composite(
-            Image.new("RGB", (900, height), bottom),
-            Image.new("RGB", (900, height), top),
-            gradient,
-        )
+        image = Image.new("RGB", (900, height), _BG)
         draw = ImageDraw.Draw(image)
         draw.rounded_rectangle((14, 14, 886, height - 14), 22, fill=_PANEL, outline=EDGE, width=2)
-        glow = Image.new("RGBA", image.size, (0, 0, 0, 0))
-        ImageDraw.Draw(glow).ellipse((600, -240, 1040, 220), fill=_BRASS + (26,))
-        image = Image.alpha_composite(
-            image.convert("RGBA"), glow.filter(ImageFilter.GaussianBlur(80))
-        )
-        draw = ImageDraw.Draw(image)
-        draw.rounded_rectangle((14, 14, 886, height - 14), 22, outline=EDGE, width=2)
 
         def label(x, y, text, size=28, color=MUTED, bold=False, anchor="lm", limit=None):
             face = font(size, bold, any("\u0900" <= c <= "\u097f" for c in text))
@@ -105,5 +92,5 @@ class Card:
                     draw.rectangle((end, 470, right, 478), colors[i])
                     end = right
         stream = BytesIO()
-        image.convert("RGB").save(stream, "JPEG", quality=94, subsampling=0)
+        image.save(stream, "JPEG", quality=94, subsampling=0)
         return stream.getvalue()

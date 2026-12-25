@@ -167,7 +167,7 @@ class NorthstarPanels:
                     await msg.reply_photo(photo, caption=body, filename="northstar.jpg", **options)
             except (OSError, ValueError, BadRequest):
                 self.event("WARN", "Card unavailable. Sent the text panel.")
-                body = f"<b>{'MySocialAgent' if self.ui.service else 'NORTHSTAR'} / {card.section}</b>\n{escape(card.title)}\n\n{body}"
+                body = f"<b>MySocialAgent / {card.section}</b>\n{escape(card.title)}\n\n{body}"
             else:
                 state["stamp"] = stamp
                 return
@@ -507,7 +507,7 @@ class NorthstarPanels:
             widths = (4,) + ((len(pages),) if pages else ()) + (2,)
             buttons += [("✓ Re-run Check", "log:check"), ("Clear Logs", "log:clear")]
             if self.ui.allow_meta:
-                buttons.append(("🔑 Env Recovery", "recover"))
+                buttons.append(("Env Recovery", "recover"))
                 widths += (2,)
             errors = counts["ERR"]
             await show(
@@ -539,7 +539,7 @@ class NorthstarPanels:
                 ("📱 WA Presence", "wpresence"),
             ]
             if self.ui.allow_meta:
-                buttons += [("🔑 Env Recovery", "recover"), ("Open Meta Case", "meta")]
+                buttons += [("Env Recovery", "recover"), ("Open Meta Case", "meta")]
             await show(
                 f"{t(lang, 'extras_title')}\n\nEvidence tools, exports, diagnostics, WhatsApp presence capability and branded add-ons.",
                 buttons + back,

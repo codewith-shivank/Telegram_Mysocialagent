@@ -169,7 +169,7 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
     async def test_card_fallback_and_form_input(self):
         with patch("northstar_panels.Card.render", side_effect=OSError):
             await self.send("hello")
-        self.assertIn("NORTHSTAR / SOCIAL MONITOR", self.msg.reply_text.await_args.args[0])
+        self.assertIn("MySocialAgent / SOCIAL MONITOR", self.msg.reply_text.await_args.args[0])
         await self.send("observe", True)
         await self.send("@sample")
         self.assertIn("Unknown: 1", self.msg.reply_photo.await_args.kwargs["caption"])

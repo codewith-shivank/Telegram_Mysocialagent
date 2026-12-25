@@ -62,12 +62,12 @@ HOME = [
     ("⌨ Commands", "cmd"),
     ("🌐 Language", "language"),
     ("➤ Invite & earn", "invite"),
-    ("👨‍💻 Developer", "developer"),
+    ("Developer", "developer"),
     ("🎧 Support", "support"),
     ("⟳ Refresh", "home"),
 ]
 
-NAV = [("❌ Cancel / Home", "home")]
+NAV = [("Cancel / Home", "home")]
 
 
 def authorized(update, admin):
@@ -275,16 +275,28 @@ class Interface:
                 ).fetchall()
                 ev_lines = [
                     f"• {et} → {ts} · {utc_str(at)}" for et, ts, at, _ in events
-                ] or ["No transition events yet."]
+                ] or ["No status changes yet. Results appear here after checks run."]
                 paused_state = "Paused (expired)" if w["expiry_paused"] else ("Paused" if w["paused"] else "Active")
                 if w["removed"]:
                     paused_state = "Removed"
+                gloss = {
+                    "ACTIVE": "confirmed live",
+                    "UNAVAILABLE": "confirmed unavailable",
+                    "UNKNOWN": "not confirmed at last check",
+                    "PENDING": "waiting for first check",
+                    "UNSUPPORTED": "automatic checks not supported for this source",
+                }.get(w["status"], "")
+                status_line = (
+                    f"Status <b>{w['status']}</b>"
+                    + (f" — {gloss}" if gloss else "")
+                    + f" · {paused_state}"
+                )
                 lines = [
                     f"<b>Watch #{w['id']}</b> · {escape(w['display_label'])}",
                     f"{PLATFORMS.get(w['platform'], (w['platform'],))[0]} · {TARGET_TYPE_LABELS.get(w['target_type'], w['target_type'])}",
                     f"<code>{escape(w['handle_or_url'])}</code>",
                     "",
-                    f"Status <b>{w['status']}</b> · {paused_state}",
+                    status_line,
                     f"Latest result {w['latest_result']} · Latency {str(w['latency_ms']) + ' ms' if w['latency_ms'] is not None else '—'}",
                     f"Time in state {duration_str(now_ts - w['state_since'])}",
                     f"Last attempt {utc_str(w['last_attempt'])} ({local_str(w['last_attempt'], self.zone)})",
@@ -395,23 +407,23 @@ class Interface:
                     "Storage · Private to this chat\n"
                     "Telegram bot chats are not end-to-end encrypted.",
                     [
-                        ("🌐 Language", "language"),
-                        ("🔔 Notifications", "notifications"),
-                        ("📡 System Status", "status"),
-                        ("🪪 My Status", "mystatus"),
-                        ("➤ Invite & earn", "invite"),
-                        ("⌨ Commands", "cmd"),
+                        ("Language", "language"),
+                        ("Notifications", "notifications"),
+                        ("System Status", "status"),
+                        ("My Status", "mystatus"),
+                        ("Invite & earn", "invite"),
+                        ("Commands", "cmd"),
                     ]
-                    + ([("🔑 Env Recovery", "recover")] if self.allow_meta else [])
+                    + ([("Env Recovery", "recover")] if self.allow_meta else [])
                     + [("Download database backup", "backupdb"), (t(lang, "btn_back"), "home")],
                     widths=(2, 2, 2, 2),
                 )
             elif action in ("plans", "mystatus"):
                 await show(
-                    "💎 MEMBERSHIP\n\n"
-                    f"Plan: {'OWNER · Lifetime' if self.allow_meta else 'PRIVATE USER'}\n"
-                    "Watchlist capacity is managed locally\n"
-                    "Storage and evidence remain subject to local disk limits.",
+                    "<b>Membership</b>\n\n"
+                    f"Plan: {'Owner · Lifetime' if self.allow_meta else 'Private workspace'}\n"
+                    "Watchlist capacity is managed on this bot.\n"
+                    "Storage and evidence are limited by the server disk.",
                     [("Dashboard", "dashboard"), ("Home", "home")],
                 )
             elif action == "status":
@@ -428,11 +440,11 @@ class Interface:
                             else "\nInstagram: missing token"
                         )
                 await show(
-                    "✦ MYSOCIALAGENT / STATUS\n\n"
+                    "MYSOCIALAGENT / STATUS\n\n"
                     f"{'🟢' if db_ok else '🔴'} Database: {'CONNECTED' if db_ok else 'CHECK FAILED'}\n"
-                    f"⏱ Uptime: {int(time.monotonic() - self.started)}s\n"
-                    f"🐍 Python: {sys.version_info.major}.{sys.version_info.minor}\n"
-                    f"🎯 Watchlist: {len(monitors)} targets\n"
+                    f"Uptime: {int(time.monotonic() - self.started)}s\n"
+                    f"Python: {sys.version_info.major}.{sys.version_info.minor}\n"
+                    f"Watchlist: {len(monitors)} targets\n"
                     "Mode: Telegram long polling" + linked,
                     [("Refresh", "status"), ("Logs", "logs"), ("Home", "home")],
                 )
@@ -487,14 +499,14 @@ class Interface:
                 ).fetchall()
                 history = action == "monitorhistory"
                 sched = [] if history else list_watches(self.store.conn, 0, 10)
-                lines = ["✦ MYSOCIALAGENT / " + ("HISTORY" if history else "MY TARGETS")]
+                lines = ["MYSOCIALAGENT / " + ("HISTORY" if history else "MY TARGETS")]
                 if sched:
                     w_icons = {"ACTIVE": "🟢", "UNAVAILABLE": "🔴", "UNKNOWN": "🟡", "PENDING": "⏳", "UNSUPPORTED": "⚪"}
                     lines += ["Scheduled watches:"]
                     for wrow in sched:
                         w = _watch_dict(wrow)
                         pflag = " [paused]" if (w["paused"] or w["expiry_paused"]) else ""
-                        lines.append(f"{w_icons.get(w['status'], '•')} #{w['id']} · {w['display_label']} ({w['platform']}){pflag}")
+                        lines.append(f"{w_icons.get(w['status'], '•')} #{w['id']} · {w['display_label']} ({w['platform']}) — {w['status']}{pflag}")
                     lines.append("")
                 if rows:
                     icons = {"ACTIVE": "🟢", "UNKNOWN": "🟡", "UNAVAILABLE": "🔴"}
@@ -505,9 +517,9 @@ class Interface:
                     ]
                 elif not sched:
                     lines.append(
-                        "No observations yet."
+                        "No observations recorded yet."
                         if history
-                        else "Your watchlist is empty. Tap Add or send /add."
+                        else "Nothing here yet. Tap Add to create a watch or record an observation."
                     )
                 buttons = [(t(lang, "btn_add"), "watch:add"), (t(lang, "btn_remove"), "remove_monitor")]
                 buttons += [("My Targets", "monitor") if history else ("History", "monitorhistory")]
