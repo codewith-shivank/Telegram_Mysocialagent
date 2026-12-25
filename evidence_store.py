@@ -93,14 +93,15 @@ def normalized(value):
 
 def identity(value):
     """Content identity ignores viewing offsets, never the stored source URL."""
-    u = urlsplit(normalized(value))
+    canonical = normalized(value)
+    u = urlsplit(canonical)
     if u.hostname == "youtube.com" and u.path == "/watch":
         params = parse_qsl(u.query, keep_blank_values=True)
         if sum(k == "v" for k, _ in params) == 1:
             return "youtube:" + next(v for k, v in params if k == "v")
     if u.hostname == "instagram.com" and re.fullmatch(r"/p/[\w-]+", u.path):
         return "instagram:" + u.path.split("/")[-1]
-    return normalized(value)
+    return canonical
 
 
 def validate(i, value):
@@ -168,10 +169,18 @@ class Store:
         pair_identity = tuple(map(identity, pair))
         with self.conn as c:
             # Read legacy v1 URL keys too; no destructive migration is needed.
+            # A legacy row whose URLs no longer pass current validation must
+            # never poison every later save: skip it for duplicate detection.
             for old_id, original, copy in c.execute(
                 "SELECT id,original,copy FROM cases"
             ):
-                if old_id != cid and (identity(original), identity(copy)) == pair_identity:
+                if old_id == cid:
+                    continue
+                try:
+                    old_identity = (identity(original), identity(copy))
+                except ValueError:
+                    continue
+                if old_identity == pair_identity:
                     return old_id, False
             if cid:
                 self.fields(cid)

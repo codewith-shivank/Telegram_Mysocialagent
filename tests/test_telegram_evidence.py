@@ -101,6 +101,45 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
         self.assertIn("RECENT EVENTS", logs)
         self.assertIn("Database OK", logs)
 
+    async def test_legacy_invalid_url_row_does_not_poison_saves(self):
+        cid, created = self.store.save(VALUES)
+        self.assertTrue(created)
+        # Simulate a legacy v1 row whose URL no longer passes validation.
+        self.store.conn.execute(
+            "UPDATE cases SET original=? WHERE id=?", ("http://localhost/old", cid)
+        )
+        self.store.conn.commit()
+        other = list(VALUES)
+        other[0] = "Other case"
+        other[2] = "https://youtube.com/watch?v=xyz"
+        other[4] = "https://instagram.com/p/B2/"
+        new_id, created2 = self.store.save(other)
+        self.assertTrue(created2)
+        self.assertNotEqual(new_id, cid)
+        # Duplicate detection still works for valid stored rows.
+        dupe_id, created3 = self.store.save(other)
+        self.assertEqual((dupe_id, created3), (new_id, False))
+
+    async def test_add_url_needs_type_prompts_type_then_review(self):
+        # Direct /add with a URL whose type cannot be inferred must prompt
+        # for the type (previously raised KeyError on parsed["target_type"]).
+        await self.send("/add https://youtube.com/")
+        self.assertIn("Select the target type", self.msg.reply_text.await_args.args[0])
+        await self.send("wtype:channel", True)
+        # Callback panels edit the query message rather than replying anew.
+        self.assertIn(
+            "Review Scheduled Watch",
+            self.u.callback_query.edit_message_text.await_args.args[0],
+        )
+        draft = self.ctx.user_data["watch_draft"]
+        self.assertEqual(draft["parsed"]["target_type"], "channel")
+        # Confirming creates the watch instead of erroring. (The wtype
+        # handler previously also KeyError'd on draft["platform"] here.)
+        await self.send("wconfirm", True)
+        self.assertEqual(
+            self.store.conn.execute("SELECT count(*) FROM watches").fetchone()[0], 1
+        )
+
     async def test_plain_text_card_navigation_and_escaping(self):
         self.u.effective_user.full_name = "A <b> & B"
         self.store.observe("sample", "UNAVAILABLE")

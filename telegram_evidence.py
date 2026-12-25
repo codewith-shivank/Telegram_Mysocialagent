@@ -305,6 +305,37 @@ class Interface:
                 btns.append((t(lang, "btn_back"), "monitor"))
                 await show("\n".join(lines), btns, widths=(2, 2))
 
+            async def _offer_watch_draft(parsed):
+                """Platform/type/review steps for a watch draft.
+
+                Shared by the guided wizard and direct ``/add <url>`` so both
+                handle ambiguous and needs-type parses (which carry no
+                ``target_type``/``canonical_key``) instead of crashing.
+                """
+                if parsed.get("ambiguous"):
+                    btns = [
+                        (f"{label} ({'Ready' if platform_capabilities(p, types[0])[0] else 'Limited'})", f"wplat:{p}")
+                        for p, (label, types) in PLATFORMS.items()
+                        if p != "whatsapp_presence"
+                    ]
+                    await show(t(lang, "add_platform_prompt", target=escape(parsed["handle_or_url"])), btns + NAV, widths=(2, 2, 2))
+                elif parsed.get("needs_type"):
+                    p = parsed["platform"]
+                    btns = [(TARGET_TYPE_LABELS[tt], f"wtype:{tt}") for tt in PLATFORMS[p][1]]
+                    await show(t(lang, "add_type_prompt", platform=PLATFORMS[p][0]), btns + NAV, widths=(2,))
+                else:
+                    cap_ok, cap_note = platform_capabilities(parsed["platform"], parsed["target_type"])
+                    interval_sec = _effective_interval()
+                    await show(
+                        f"{t(lang, 'add_review_title')}\n\n"
+                        f"Source: {parsed['handle_or_url']}\n"
+                        f"Platform: {PLATFORMS[parsed['platform']][0]} · {TARGET_TYPE_LABELS[parsed['target_type']]}\n"
+                        f"Mode: Scheduled watch · Interval: {interval_sec // 60} min\n"
+                        f"Provider status: {'Authorized' if cap_ok else 'Simulated / Limited'} ({cap_note})",
+                        [(t(lang, "btn_confirm"), "wconfirm"), (t(lang, "btn_edit"), "wedit"), (t(lang, "btn_cancel"), "home")],
+                        widths=(2, 1),
+                    )
+
             if unknown_cmd:
                 await home(t(lang, "unknown_command", cmd=unknown_cmd))
             elif action == "owner_only":
@@ -554,6 +585,9 @@ class Interface:
                     draft["parsed"] = parse_target(draft["raw"], platform=draft["platform"])
                 elif action.startswith("wtype:"):
                     draft["target_type"] = action.split(":", 1)[1]
+                    # The needs-type path reaches here without a prior wplat tap,
+                    # so fall back to the platform inferred during draft creation.
+                    draft["platform"] = draft.get("platform") or draft["parsed"].get("platform")
                     draft["parsed"] = parse_target(
                         draft["raw"], platform=draft["platform"], target_type=draft["target_type"]
                     )
@@ -669,29 +703,7 @@ class Interface:
                     parsed = parse_target(value)
                     state["watch_draft"] = {"raw": value, "parsed": parsed}
                     state.pop("mode", None)
-                    if parsed.get("ambiguous"):
-                        btns = [
-                            (f"{label} ({'Ready' if platform_capabilities(p, types[0])[0] else 'Limited'})", f"wplat:{p}")
-                            for p, (label, types) in PLATFORMS.items()
-                            if p != "whatsapp_presence"
-                        ]
-                        await show(t(lang, "add_platform_prompt", target=escape(parsed["handle_or_url"])), btns + NAV, widths=(2, 2, 2))
-                    elif parsed.get("needs_type"):
-                        p = parsed["platform"]
-                        btns = [(TARGET_TYPE_LABELS[tt], f"wtype:{tt}") for tt in PLATFORMS[p][1]]
-                        await show(t(lang, "add_type_prompt", platform=PLATFORMS[p][0]), btns + NAV, widths=(2,))
-                    else:
-                        cap_ok, cap_note = platform_capabilities(parsed["platform"], parsed["target_type"])
-                        interval_sec = _effective_interval()
-                        await show(
-                            f"{t(lang, 'add_review_title')}\n\n"
-                            f"Source: {parsed['handle_or_url']}\n"
-                            f"Platform: {PLATFORMS[parsed['platform']][0]} · {TARGET_TYPE_LABELS[parsed['target_type']]}\n"
-                            f"Mode: Scheduled watch · Interval: {interval_sec // 60} min\n"
-                            f"Provider status: {'Authorized' if cap_ok else 'Simulated / Limited'} ({cap_note})",
-                            [(t(lang, "btn_confirm"), "wconfirm"), (t(lang, "btn_edit"), "wedit"), (t(lang, "btn_cancel"), "home")],
-                            widths=(2, 1),
-                        )
+                    await _offer_watch_draft(parsed)
                     return
                 mode = action or state["mode"]
                 parts = value.split()[1:] if action else value.split()
@@ -710,17 +722,7 @@ class Interface:
                     parsed = parse_target(parts[0])
                     state.clear()
                     state["watch_draft"] = {"raw": parts[0], "parsed": parsed}
-                    cap_ok, cap_note = platform_capabilities(parsed["platform"], parsed["target_type"])
-                    interval_sec = _effective_interval()
-                    await show(
-                        f"{t(lang, 'add_review_title')}\n\n"
-                        f"Source: {parsed['handle_or_url']}\n"
-                        f"Platform: {PLATFORMS[parsed['platform']][0]} · {TARGET_TYPE_LABELS[parsed['target_type']]}\n"
-                        f"Mode: Scheduled watch · Interval: {interval_sec // 60} min\n"
-                        f"Provider status: {'Authorized' if cap_ok else 'Simulated / Limited'} ({cap_note})",
-                        [(t(lang, "btn_confirm"), "wconfirm"), (t(lang, "btn_edit"), "wedit"), (t(lang, "btn_cancel"), "home")],
-                        widths=(2, 1),
-                    )
+                    await _offer_watch_draft(parsed)
                 elif action in ("observe", "remove_monitor") and not parts:
                     state.clear()
                     state["mode"] = mode
@@ -1017,7 +1019,7 @@ class Interface:
             await msg.reply_text(
                 "Storage is temporarily busy or unavailable. Try again in a moment; use /cancel to exit."
             )
-        except (ValueError, IndexError):
+        except (ValueError, IndexError, KeyError):
             await msg.reply_text(
                 "Invalid input. Check the field, filename, size or format and try again. Use /cancel to exit."
             )

@@ -157,7 +157,16 @@ class WorkspaceHardening(unittest.IsolatedAsyncioTestCase):
             await self.s.handle(ui, "tenant:sales", "", self.ctx, show)
         self.assertEqual(self.s.tenants.list_tenants(), [])
 
-        with patch.dict(os.environ, {"SIMULATOR_ENABLED": "true"}):
+        # SIMULATOR_ENABLED alone (e.g. in a live deployment) must stay inert:
+        # sandbox flows also require PAYMENTS_MODE=test. See member_panels.
+        with patch.dict(os.environ, {"SIMULATOR_ENABLED": "true", "PAYMENTS_MODE": "live"}):
+            await self.send("/waconnect")
+            await self.tap("wa:number")
+            self.assertIn("sandbox-only", self.msg.reply_text.await_args.args[0])
+            self.assertFalse(self.l.member(43)["wa_pending_code"])
+        with patch.dict(
+            os.environ, {"SIMULATOR_ENABLED": "true", "PAYMENTS_MODE": "test"}
+        ):
             await self.send("/waconnect")
             await self.tap("wa:number")
             await self.send("919876543210")

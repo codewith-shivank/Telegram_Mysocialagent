@@ -54,8 +54,19 @@ No automatic renewal. Access expires at the end of the purchased term. Contact /
 
 
 def simulation_enabled():
-    """Guided sandbox verification and demo data are never available in live mode."""
-    return os.getenv("PAYMENTS_MODE") == "test" or enabled("SIMULATOR_ENABLED")
+    """Guided sandbox verification and demo data are never available in live mode.
+
+    Both conditions are required: ``PAYMENTS_MODE=test`` (which startup already
+    restricts to an isolated ``sandbox`` store and a dedicated test bot) *and*
+    the explicit ``SIMULATOR_ENABLED`` opt-in. ``SIMULATOR_ENABLED`` alone --
+    e.g. flipped on in a live deployment -- must never enable the guided
+    WhatsApp verification code or tenant-demo provisioning.
+    """
+    return (
+        os.getenv("PAYMENTS_MODE") == "test"
+        and enabled("SIMULATOR_ENABLED")
+        and not enabled("PUBLIC_LAUNCH_APPROVED")
+    )
 
 
 def wa_ready(uid):

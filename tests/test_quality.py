@@ -14,8 +14,10 @@ from telegram.constants import ChatAction
 from evidence_store import Store
 from membership import Ledger, now
 from portal import create_app
+from providers import SimulatedProvider
 from telegram_evidence import Interface
 from tenants import TenantManager
+from watches import add_watch, parse_target
 from workers import scan
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -96,6 +98,45 @@ class FeatureGateRegressions(unittest.IsolatedAsyncioTestCase):
             await scan(self.l, 42)
         self.assertEqual(self.l.sql("SELECT checks FROM members WHERE uid=43").fetchone()[0], 1)
         self.assertEqual(self.l.sql("SELECT checks FROM members WHERE uid=44").fetchone()[0], 0)
+
+    async def test_scan_isolates_broken_owner_and_member_workspaces(self):
+        # A corrupt owner DB must not abort member scans or the scheduler
+        # heartbeat; failures are recorded per workspace instead.
+        root = Path(self.d.name)
+        broken_owner = root / "broken-owner" / "telegram.db"
+        broken_owner.parent.mkdir(parents=True)
+        broken_owner.write_bytes(b"not a sqlite database")
+        # Member 44 has a corrupt workspace DB; member 43 has a due watch.
+        broken_member = self.l.folder / "users" / "44" / "telegram.db"
+        broken_member.parent.mkdir(parents=True)
+        broken_member.write_bytes(b"not a sqlite database")
+        self.l.apply_reference_quota_profile()
+        store43 = Store(
+            self.l.folder / "users" / "43" / "telegram.db",
+            self.l.folder / "users" / "43" / "evidence",
+        )
+        self.addCleanup(store43.conn.close)
+        add_watch(store43.conn, parse_target("https://example.com/page"), 900, now_ts=1000)
+        with patch.dict("os.environ", {"TESTER_IDS": "43,44"}, clear=True):
+            await scan(
+                self.l,
+                42,
+                simulator=SimulatedProvider(),
+                now_fn=lambda: 2000,
+                owner_db=broken_owner,
+                owner_evidence=root / "broken-owner" / "evidence",
+            )
+        # Member 43's due watch was checked despite both broken workspaces...
+        self.assertEqual(self.l.sql("SELECT checks FROM members WHERE uid=43").fetchone()[0], 1)
+        # ...the scheduler heartbeat was still refreshed...
+        self.assertIsNotNone(
+            self.l.sql("SELECT at FROM health WHERE name='scheduler'").fetchone()
+        )
+        # ...and each failure was recorded per workspace, not fatal.
+        failures = self.l.sql(
+            "SELECT count(*) FROM events WHERE category='scan_failed'"
+        ).fetchone()[0]
+        self.assertEqual(failures, 2)
 
     async def test_tenant_poller_release_allows_reacquire(self):
         with patch.dict("os.environ", {"PAYMENTS_MODE": "test", "SIMULATOR_ENABLED": "true"}, clear=True):

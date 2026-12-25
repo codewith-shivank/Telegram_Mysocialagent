@@ -161,16 +161,41 @@ async def scan_workspace_watches(
     return transitions
 
 
+def _scheduler_heartbeat(l):
+    """Refresh scheduler liveness; a heartbeat failure must never abort a scan."""
+    try:
+        l.sql("INSERT OR REPLACE INTO health VALUES('scheduler',?)", (now(),))
+    except Exception:  # noqa: BLE001 - freshness is retried next workspace/cycle
+        pass
+
+
+def _event_best_effort(l, category, uid=None):
+    """Record an event without letting a ledger failure abort the caller."""
+    try:
+        l.event(category, uid)
+    except Exception:  # noqa: BLE001 - isolation beats bookkeeping here
+        pass
+
+
 async def scan(l, owner, *, simulator=None, now_fn=now, owner_db=None, owner_evidence=None):
     sem = asyncio.Semaphore(4)
+    _scheduler_heartbeat(l)
     if owner_db and owner_evidence:
-        owner_store = Store(owner_db, owner_evidence)
+        # Isolate the owner workspace exactly like members below: one broken
+        # or locked workspace must never abort the remaining scans, the
+        # scheduler heartbeat, or the daily backup that follows this scan.
+        owner_store = None
         try:
+            owner_store = Store(owner_db, owner_evidence)
             await scan_workspace_watches(
                 l, owner, owner_store, is_owner=True, simulator=simulator, now_fn=now_fn, semaphore=sem
             )
+        except (ValueError, sqlite3.Error, OSError):
+            _event_best_effort(l, "scan_failed", owner)
         finally:
-            owner_store.conn.close()
+            if owner_store is not None:
+                owner_store.conn.close()
+        _scheduler_heartbeat(l)
 
     seen_uids = set()
     for key in tuple(os.environ):
@@ -188,8 +213,9 @@ async def scan(l, owner, *, simulator=None, now_fn=now, owner_db=None, owner_evi
             continue
         seen_uids.add(uid)
         root = l.folder / "users" / str(uid)
-        store = Store(root / "telegram.db", root / "evidence")
+        store = None
         try:
+            store = Store(root / "telegram.db", root / "evidence")
             api = linked(l, uid, store)
             result, payload = await api.check()
             if result in ("OK", "UNKNOWN"):
@@ -205,9 +231,11 @@ async def scan(l, owner, *, simulator=None, now_fn=now, owner_db=None, owner_evi
                 l, uid, store, is_owner=False, simulator=simulator, now_fn=now_fn, semaphore=sem
             )
         except (ValueError, sqlite3.Error, OSError):
-            l.event("scan_failed", uid)
+            _event_best_effort(l, "scan_failed", uid)
         finally:
-            store.conn.close()
+            if store is not None:
+                store.conn.close()
+        _scheduler_heartbeat(l)
         await asyncio.sleep(0)
 
     # Also scan member workspaces that have scheduled watches without linked IG env vars.
@@ -222,15 +250,18 @@ async def scan(l, owner, *, simulator=None, now_fn=now, owner_db=None, owner_evi
         db_file = root / "telegram.db"
         if not db_file.is_file():
             continue
-        store = Store(db_file, root / "evidence")
+        store = None
         try:
+            store = Store(db_file, root / "evidence")
             await scan_workspace_watches(
                 l, uid, store, is_owner=False, simulator=simulator, now_fn=now_fn, semaphore=sem
             )
         except (ValueError, sqlite3.Error, OSError):
-            l.event("scan_failed", uid)
+            _event_best_effort(l, "scan_failed", uid)
         finally:
-            store.conn.close()
+            if store is not None:
+                store.conn.close()
+        _scheduler_heartbeat(l)
 
 
 async def whatsapp(uid, body, *, to_number=None):
@@ -413,22 +444,32 @@ async def run_jobs(l, bot, owner, db, evidence, billing=None, *, simulator=None)
                 billing.crypto_expire()
                 await billing.follow_up()
             except Exception:
-                l.event("billing_worker_error")
+                _event_best_effort(l, "billing_worker_error")
             await asyncio.sleep(60)
 
     async def routine():
         while True:
+            # Sections are isolated: a scan (or purge/backup) failure must not
+            # skip the others, and heartbeats measure loop liveness even when
+            # one workspace keeps failing its scans.
             try:
                 l.reminders()
                 l.sql("DELETE FROM events WHERE at<?", (now() - 30 * DAY,))
                 # Preserve done=-1 (ambiguous timeout / exhausted retries) for owner review.
                 l.sql("DELETE FROM queue WHERE done IN (1,2) AND due<?", (now() - 7 * DAY,))
+            except Exception:
+                _event_best_effort(l, "scheduler_error")
+            _scheduler_heartbeat(l)
+            try:
                 await scan(l, owner, simulator=simulator, owner_db=db, owner_evidence=evidence)
-                l.sql("INSERT OR REPLACE INTO health VALUES('scheduler',?)", (now(),))
+            except Exception:
+                _event_best_effort(l, "scheduler_error")
+            _scheduler_heartbeat(l)
+            try:
                 await asyncio.to_thread(backup, l.folder, evidence, db)
                 l.sql("INSERT OR REPLACE INTO health VALUES('backup',?)", (now(),))
             except Exception:
-                l.event("scheduler_error")
+                _event_best_effort(l, "backup_error")
             await asyncio.sleep(60)
 
     async def dispatch():
@@ -437,14 +478,17 @@ async def run_jobs(l, bot, owner, db, evidence, billing=None, *, simulator=None)
         while True:
             try:
                 await deliver(l, bot, owner)
-                if (
-                    clock() - last_heartbeat >= 15
-                    or not l.sql("SELECT 1 FROM health WHERE name='dispatcher'").fetchone()
-                ):
+            except Exception:
+                _event_best_effort(l, "queue_error")
+            # Heartbeat measures loop liveness, independent of delivery success.
+            try:
+                if clock() - last_heartbeat >= 15 or not l.sql(
+                    "SELECT 1 FROM health WHERE name='dispatcher'"
+                ).fetchone():
                     l.sql("INSERT OR REPLACE INTO health VALUES('dispatcher',?)", (now(),))
                     last_heartbeat = clock()
-            except Exception:
-                l.event("queue_error")
+            except Exception:  # noqa: BLE001 - retried on the next iteration
+                pass
             await asyncio.sleep(1)
 
     jobs = [routine(), dispatch()]
