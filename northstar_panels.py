@@ -137,7 +137,10 @@ class NorthstarPanels:
             state["allowed"] = {
                 code for _, code in buttons if not code.startswith(("url:", "copy:"))
             }
-        options = dict(reply_markup=markup, parse_mode="HTML" if (card or animation_path) else None)
+        html_body = bool(card or animation_path) or bool(
+            re.search(r"</?(b|i|code|strong|em|blockquote|u|s|a\s)[ >/]", body)
+        )
+        options = dict(reply_markup=markup, parse_mode="HTML" if html_body else None)
         if animation_path and Path(animation_path).is_file() and len(body.encode("utf-16-le")) <= 2048:
             try:
                 raw_gif = Path(animation_path).read_bytes()
@@ -284,7 +287,7 @@ class NorthstarPanels:
             "SELECT interval_sec, latency_ms, last_attempt FROM watches WHERE removed=0 ORDER BY last_attempt DESC LIMIT 1"
         ).fetchone()
         measured_ms = api_ms if api_ms is not None else (latest_watch[1] if latest_watch else None)
-        latency = f" · ⚡ {measured_ms} ms" if measured_ms is not None else ""
+        latency = f" · {measured_ms} ms" if measured_ms is not None else ""
         cycle = f"{latest_watch[0]}s" if latest_watch and latest_watch[0] == 30 else (
             f"{latest_watch[0] // 60}m" if latest_watch else (
                 f"{self.ui.instagram.interval // 60}m" if linked else "—"
@@ -296,19 +299,19 @@ class NorthstarPanels:
             f"{t(lang, 'home_title')}\n"
             + (f"\n{escape(notice)}\n" if notice else "")
             + f"\n{t(lang, 'home_account')}\n"
-            f"👤 <code>{masked}</code> · {escape(name)}\n"
-            f"🏅 {role} · {access.title()} ({days_left}) · {quota_text}\n\n"
+            f"{escape(name)} · <code>{masked}</code>\n"
+            f"{role} · {access.title()} ({days_left}) · {quota_text}\n\n"
             f"{t(lang, 'home_watchlist')}\n"
-            f"📦 Monitoring · <b>{total}</b> target{'s' if total != 1 else ''} · ⏱ {cycle}\n"
-            f"🟢 Live: {live} · 🟡 Unknown: {unknown} · 🔴 Down: {down}\n"
-            f"📉 Removed: {wcounts['removed_events']} · 📈 Recovered: {wcounts['recovered_events']} · 🔔 {alerts}\n\n"
+            f"Monitoring <b>{total}</b> target{'s' if total != 1 else ''}"
+            + (f" · checked every {cycle}\n" if cycle != "—" else "\n")
+            + f"🟢 Live: {live} · 🟡 Unknown: {unknown} · 🔴 Down: {down}\n"
+            f"Removed {wcounts['removed_events']} · Recovered {wcounts['recovered_events']} · Alerts {alerts}\n\n"
             f"{t(lang, 'home_system')}\n"
-            f"🔒 ONLINE{latency} · {uptime // 60}m {uptime % 60}s uptime\n"
-            "🟢 DATABASE CONNECTED\n"
-            f"📁 Cases: {cases} · 📎 Evidence: {files}\n"
+            f"● ONLINE{latency} · up {uptime // 60}m {uptime % 60}s\n"
+            f"DATABASE CONNECTED · Cases {cases} · Evidence {files}\n"
             + (f"\n{t(lang, 'home_waiting')}\n" if not total else "")
-            + "\n/cmd · /plans · /mystatus · /support"
-            + (" · /admin" if self.ui.allow_meta and self.ui.service else "")
+            + "\n<code>/cmd · /plans · /mystatus · /support</code>"
+            + (" · <code>/admin</code>" if self.ui.allow_meta and self.ui.service else "")
         )
         caption = _truncate_html(caption, 980)
         await show(caption, buttons, card=card, animation_path=gif or None)

@@ -7,6 +7,7 @@ MySocialAgent is a private Telegram bot for manual social account watchlists, ev
 ## Contents
 
 - [Reference bot comparison and missing features](docs/reference/README.md)
+- [Design system](docs/DESIGN.md)
 - [Features](#features)
 - [Plans and limits](#plans-and-limits)
 - [Bot commands and menus](#bot-commands-and-menus)

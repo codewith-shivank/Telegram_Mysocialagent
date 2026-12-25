@@ -280,17 +280,18 @@ class Interface:
                 if w["removed"]:
                     paused_state = "Removed"
                 lines = [
-                    f"🎯 Watch #{w['id']} · {w['display_label']}",
-                    f"Platform: {PLATFORMS.get(w['platform'], (w['platform'],))[0]} ({TARGET_TYPE_LABELS.get(w['target_type'], w['target_type'])})",
-                    f"Source: {w['handle_or_url']}",
-                    f"Confirmed state: <b>{w['status']}</b> · Schedule: {paused_state}",
-                    f"Latest raw result: {w['latest_result']} · Latency: {str(w['latency_ms']) + ' ms' if w['latency_ms'] is not None else '—'}",
-                    f"Time in state: {duration_str(now_ts - w['state_since'])}",
-                    f"Last attempt: {utc_str(w['last_attempt'])} ({local_str(w['last_attempt'], self.zone)})",
-                    f"Last successful check: {utc_str(w['last_success'])}",
-                    f"Next eligible check: {utc_str(w['next_due'])}",
+                    f"<b>Watch #{w['id']}</b> · {escape(w['display_label'])}",
+                    f"{PLATFORMS.get(w['platform'], (w['platform'],))[0]} · {TARGET_TYPE_LABELS.get(w['target_type'], w['target_type'])}",
+                    f"<code>{escape(w['handle_or_url'])}</code>",
                     "",
-                    "Recent history:",
+                    f"Status <b>{w['status']}</b> · {paused_state}",
+                    f"Latest result {w['latest_result']} · Latency {str(w['latency_ms']) + ' ms' if w['latency_ms'] is not None else '—'}",
+                    f"Time in state {duration_str(now_ts - w['state_since'])}",
+                    f"Last attempt {utc_str(w['last_attempt'])} ({local_str(w['last_attempt'], self.zone)})",
+                    f"Last successful check {utc_str(w['last_success'])}",
+                    f"Next eligible check {utc_str(w['next_due'])}",
+                    "",
+                    "Recent transitions:",
                     *ev_lines,
                 ]
                 if notice:
