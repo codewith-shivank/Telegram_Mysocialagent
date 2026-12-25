@@ -11,3 +11,7 @@
 ## 2026-12-25 - Starting Build in Public
 - Started a public log for future build and learning notes.
 - No project details or milestones to report in this entry.
+
+## 2026-12-25 - Starting My Build Log
+- Added a first entry: `/start`.
+- No project details or milestones to report yet.
