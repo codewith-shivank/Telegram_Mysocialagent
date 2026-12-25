@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 
 from billing import Billing
+from tests.mongo_fixture import drop_database, fresh_database
 from evidence_store import Store
 from instagram_monitor import InstagramMonitor
 from membership import Ledger, now
@@ -79,12 +80,12 @@ class FeatureFlags(unittest.IsolatedAsyncioTestCase):
             d = tempfile.TemporaryDirectory()
             self.addCleanup(d.cleanup)
             root = Path(d.name) / "sandbox"
-            l = Ledger(root)
-            self.addCleanup(l.db.close)
+            mongo_client, mongo_db = fresh_database()
+            self.addCleanup(drop_database, mongo_client, mongo_db)
+            l = Ledger(mongo_db)
             l.register(43)
             b = Billing(l)
-            store = Store(root / "telegram.db", root / "evidence")
-            self.addCleanup(store.conn.close)
+            store = Store(mongo_db, "main", root / "evidence")
             router = PublicRouter(Interface(store, 42, UTC), root / "users", UTC)
             self.addCleanup(router.close)
             service = router.connect(l)
@@ -150,10 +151,10 @@ class FeatureFlags(unittest.IsolatedAsyncioTestCase):
 
             # WhatsApp delivery path with a mocked sink.
             l.grant(43, "Premium", 30, "premium43")
-            l.sql("UPDATE members SET wa=1, wa_verified=1, wa_number='919876543210' WHERE uid=43")
+            l.update_member(43, wa=1, wa_verified=1, wa_number="919876543210")
             l.enqueue(43, "Sandbox alert", "wa", tag="wa:flag:1")
             await deliver(l, AsyncMock(), 42, wa_sink=AsyncMock(return_value="wamid.1"))
-            self.assertEqual(l.sql("SELECT status FROM delivery_log WHERE provider_ref='wamid.1'").fetchone()[0],
+            self.assertEqual(l.delivery_c.find_one({"provider_ref": "wamid.1"})["status"],
                              "accepted")
 
     async def test_public_launch_dm_webhook_dry_run(self):
@@ -174,8 +175,9 @@ class FeatureFlags(unittest.IsolatedAsyncioTestCase):
         with patch.dict(os.environ, env, clear=True):
             d = tempfile.TemporaryDirectory()
             self.addCleanup(d.cleanup)
-            l = Ledger(Path(d.name))
-            self.addCleanup(l.db.close)
+            mongo_client, mongo_db = fresh_database()
+            self.addCleanup(drop_database, mongo_client, mongo_db)
+            l = Ledger(mongo_db)
             app = create_app(l)
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app), base_url="https://example.org"

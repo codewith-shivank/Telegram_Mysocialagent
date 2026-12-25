@@ -13,6 +13,7 @@ import httpx
 from evidence_store import Store
 from membership import Ledger, now
 from portal import create_app
+from tests.mongo_fixture import drop_database, fresh_database
 from workers import deliver, run_jobs
 
 
@@ -20,8 +21,9 @@ class Channels(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.folder = tempfile.TemporaryDirectory()
         self.addCleanup(self.folder.cleanup)
-        self.l = Ledger(self.folder.name)
-        self.addCleanup(self.l.db.close)
+        self.mongo_client, self.db = fresh_database()
+        self.addCleanup(drop_database, self.mongo_client, self.db)
+        self.l = Ledger(self.db)
         self.l.register(43)
         self.env = patch.dict(
             os.environ,
@@ -91,27 +93,25 @@ class Channels(unittest.IsolatedAsyncioTestCase):
         ) as api:
             self.l.grant(43, "Premium", 30, "test")
             for flag in (0, 1):
-                self.l.sql("UPDATE members SET wa=? WHERE uid=43", (flag,))
+                self.l.update_member(43, wa=flag)
                 self.l.enqueue(43, "Posts changed", "wa")
                 await deliver(self.l, AsyncMock(), 1)
             api.assert_awaited_once()
-            self.l.sql("UPDATE grants SET void=1")
+            self.l.revoke_grants(43)
             self.l.enqueue(43, "More changes", "wa")
             await deliver(self.l, AsyncMock(), 1)
             api.assert_awaited_once()
 
     async def test_workers_and_health(self):
         root = Path(self.folder.name)
-        db = root / "telegram.db"
-        store = Store(db, root / "evidence")
-        store.conn.close()
-        job = asyncio.create_task(run_jobs(self.l, AsyncMock(), 43, db, store.root))
+        store = Store(self.db, "main", root / "evidence")
+        job = asyncio.create_task(run_jobs(self.l, AsyncMock(), 43, self.db, store.root))
         try:
             for _ in range(50):
-                if self.l.sql("SELECT count(*) FROM health").fetchone()[0] == 3:
+                if self.l.health_c.count_documents({}) == 3:
                     break
                 await asyncio.sleep(0.05)
-            self.assertEqual(self.l.sql("SELECT count(*) FROM health").fetchone()[0], 3)
+            self.assertEqual(self.l.health_c.count_documents({}), 3)
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=create_app(self.l)),
                 base_url="https://example.org",

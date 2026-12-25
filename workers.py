@@ -1,25 +1,35 @@
-"""Async single-poller jobs, shared owner/member alert routing, and watch workers."""
+"""Async single-poller jobs, shared owner/member alert routing, and watch workers.
+
+Storage is MongoDB (see ``mongo_db``): workspaces are tenant-scoped document
+sets, checks are counted with atomic ``$inc``, and the daily backup is a
+MongoDB JSONL zip plus a copy of the private evidence files.
+"""
 
 import asyncio
+import io
 import os
 import re
 import shutil
-import sqlite3
 import tempfile
+import zipfile
 from pathlib import Path
 
 import httpx
+from pymongo.errors import PyMongoError
 
 from evidence_store import Store
 from i18n import t
 from instagram_monitor import InstagramMonitor
 from member_panels import _wa_dest, wa_ready
-from membership import DAY, enabled, now
+from membership import DAY, Denied, enabled, now
+from mongo_db import export_cluster_zip
 from providers import run_provider_check
 from watches import (
     duration_str,
+    list_due_watches,
     reconcile_expiry,
     record_check_result,
+    tenants_with_watches,
     utc_str,
 )
 
@@ -126,51 +136,78 @@ async def scan_workspace_watches(
     semaphore=None,
 ):
     """Reconcile expiry and run due scheduled watches for one workspace."""
+    db, tenant = store.db, store.tenant
     current_ts = int(now_fn())
     if is_owner:
-        reconcile_expiry(store.conn, 0, True, None, current_ts)
+        reconcile_expiry(db, tenant, 0, True, None, current_ts)
     else:
         q = l.auto_quota(uid)
-        reconcile_expiry(store.conn, q["max_watches"], q["unlimited"], q["allowed_platforms"], current_ts)
+        reconcile_expiry(db, tenant, q["max_watches"], q["unlimited"], q["allowed_platforms"], current_ts)
 
-    due_rows = store.conn.execute(
-        """SELECT * FROM watches
-           WHERE removed=0 AND paused=0 AND expiry_paused=0 AND next_due<=?
-           ORDER BY next_due LIMIT 20""",
-        (current_ts,),
-    ).fetchall()
+    due_rows = list_due_watches(db, tenant, current_ts, limit=20)
     if not due_rows:
         return []
-    cols = [d[0] for d in store.conn.execute("SELECT * FROM watches LIMIT 0").description]
     transitions = []
     sem = semaphore or asyncio.Semaphore(4)
 
-    async def check_one(raw):
-        w = dict(zip(cols, raw))
+    async def check_one(w):
         async with sem:
             outcome, latency_ms = await run_provider_check(w, simulator=simulator)
         return w, outcome, latency_ms
 
     results = await asyncio.gather(*(check_one(row) for row in due_rows))
     for w, outcome, latency_ms in results:
-        l.sql("UPDATE members SET checks=checks+1 WHERE uid=?", (uid,))
-        event = record_check_result(store.conn, w["id"], outcome, current_ts, latency_ms=latency_ms)
+        l.increment_checks(uid)
+        event = record_check_result(db, tenant, w["id"], outcome, current_ts, latency_ms=latency_ms)
         if event:
             transitions.append(event)
             enqueue_watch_alerts(l, uid, event, is_owner=is_owner)
     return transitions
 
 
+def _scheduler_heartbeat(l):
+    """Refresh scheduler liveness; a heartbeat failure must never abort a scan."""
+    try:
+        l.set_health("scheduler")
+    except Exception:  # noqa: BLE001 - freshness is retried next workspace/cycle
+        pass
+
+
+def _event_best_effort(l, category, uid=None):
+    """Record an event without letting a ledger failure abort the caller."""
+    try:
+        l.event(category, uid)
+    except Exception:  # noqa: BLE001 - isolation beats bookkeeping here
+        pass
+
+
+def _users_base():
+    return Path(os.getenv("EVIDENCE_DIRECTORY", "private-data/evidence")).resolve().parent / "users"
+
+
+def _launch_allowed(uid):
+    return enabled("PUBLIC_LAUNCH_APPROVED") or str(uid) in os.getenv(
+        "TESTER_IDS", ""
+    ).split(",")
+
+
 async def scan(l, owner, *, simulator=None, now_fn=now, owner_db=None, owner_evidence=None):
     sem = asyncio.Semaphore(4)
+    _scheduler_heartbeat(l)
+    main_db = owner_db or l.db
+    users_base = _users_base()
     if owner_db and owner_evidence:
-        owner_store = Store(owner_db, owner_evidence)
+        # Isolate the owner workspace exactly like members below: one broken
+        # workspace must never abort the remaining scans, the scheduler
+        # heartbeat, or the daily backup that follows this scan.
         try:
+            owner_store = Store(owner_db, "main", owner_evidence)
             await scan_workspace_watches(
                 l, owner, owner_store, is_owner=True, simulator=simulator, now_fn=now_fn, semaphore=sem
             )
-        finally:
-            owner_store.conn.close()
+        except (ValueError, PyMongoError, OSError):
+            _event_best_effort(l, "scan_failed", owner)
+        _scheduler_heartbeat(l)
 
     seen_uids = set()
     for key in tuple(os.environ):
@@ -179,21 +216,21 @@ async def scan(l, owner, *, simulator=None, now_fn=now, owner_db=None, owner_evi
         uid = int(key.split("_")[-1])
         if uid == owner:
             continue
-        member = l.sql("SELECT blocked FROM members WHERE uid=?", (uid,)).fetchone()
-        if not member or member["blocked"]:
+        try:
+            member = l.member(uid)
+        except Denied:
             continue
-        if not enabled("PUBLIC_LAUNCH_APPROVED") and str(uid) not in os.getenv(
-            "TESTER_IDS", ""
-        ).split(","):
+        if member["blocked"]:
+            continue
+        if not _launch_allowed(uid):
             continue
         seen_uids.add(uid)
-        root = l.folder / "users" / str(uid)
-        store = Store(root / "telegram.db", root / "evidence")
         try:
+            store = Store(main_db, f"user:{uid}", users_base / str(uid) / "evidence")
             api = linked(l, uid, store)
             result, payload = await api.check()
             if result in ("OK", "UNKNOWN"):
-                l.sql("UPDATE members SET checks=checks+1 WHERE uid=?", (uid,))
+                l.increment_checks(uid)
             if result == "UNKNOWN":
                 l.event("instagram_unavailable", uid)
             if payload and payload[1] and not l.member(uid)["mute"]:
@@ -204,33 +241,37 @@ async def scan(l, owner, *, simulator=None, now_fn=now, owner_db=None, owner_evi
             await scan_workspace_watches(
                 l, uid, store, is_owner=False, simulator=simulator, now_fn=now_fn, semaphore=sem
             )
-        except (ValueError, sqlite3.Error, OSError):
-            l.event("scan_failed", uid)
-        finally:
-            store.conn.close()
+        except (ValueError, PyMongoError, OSError):
+            _event_best_effort(l, "scan_failed", uid)
+        _scheduler_heartbeat(l)
         await asyncio.sleep(0)
 
     # Also scan member workspaces that have scheduled watches without linked IG env vars.
-    for (uid,) in l.sql("SELECT uid FROM members WHERE uid<>? AND blocked=0", (owner,)).fetchall():
-        if uid in seen_uids:
+    for tenant in tenants_with_watches(main_db):
+        if not str(tenant).startswith("user:"):
             continue
-        if not enabled("PUBLIC_LAUNCH_APPROVED") and str(uid) not in os.getenv(
-            "TESTER_IDS", ""
-        ).split(","):
-            continue
-        root = l.folder / "users" / str(uid)
-        db_file = root / "telegram.db"
-        if not db_file.is_file():
-            continue
-        store = Store(db_file, root / "evidence")
         try:
+            uid = int(str(tenant).split(":", 1)[1])
+        except ValueError:
+            continue
+        if uid in seen_uids or uid == owner:
+            continue
+        if not _launch_allowed(uid):
+            continue
+        try:
+            member = l.member(uid)
+        except Denied:
+            continue
+        if member["blocked"]:
+            continue
+        try:
+            store = Store(main_db, f"user:{uid}", users_base / str(uid) / "evidence")
             await scan_workspace_watches(
                 l, uid, store, is_owner=False, simulator=simulator, now_fn=now_fn, semaphore=sem
             )
-        except (ValueError, sqlite3.Error, OSError):
-            l.event("scan_failed", uid)
-        finally:
-            store.conn.close()
+        except (ValueError, PyMongoError, OSError):
+            _event_best_effort(l, "scan_failed", uid)
+        _scheduler_heartbeat(l)
 
 
 async def whatsapp(uid, body, *, to_number=None):
@@ -275,15 +316,13 @@ async def discord_send(dest, body):
 
 
 async def deliver(l, bot, owner, *, discord_sink=None, wa_sink=None):
-    row = l.sql(
-        "SELECT * FROM queue WHERE done=0 AND due<=? ORDER BY priority DESC,id LIMIT 1", (now(),)
-    ).fetchone()
+    row = l.next_queue_item()
     if not row:
         return
     uid, kind = row["uid"], row["kind"]
     user = l.member(uid)
     is_owner = uid == owner
-    tag = row["tag"] or f"q:{row['id']}"
+    tag = row.get("tag") or f"q:{row['id']}"
     ekey = tag.split(":", 1)[1] if ":" in tag and tag.startswith(("tg:", "dc:", "wa:")) else tag
     dest = _wa_dest(uid, user) if kind == "wa" else _discord_dest(uid, user) if kind == "discord" else str(uid)
     done = 1
@@ -348,18 +387,19 @@ async def deliver(l, bot, owner, *, discord_sink=None, wa_sink=None):
                 ekey, uid, kind, dest, "failed", error_code=type(exc).__name__[:40]
             )
         l.event("delivery_abandoned" if done else "delivery_retry", uid)
-    l.sql(
-        "UPDATE queue SET done=?,due=?,attempts=attempts+1 WHERE id=?",
-        (done, now() + 30 * 2 ** row["attempts"], row["id"]),
-    )
+    l.finish_queue_item(row["id"], done, now() + 30 * 2 ** row["attempts"])
 
 
 def backup(folder, evidence, db):
+    """Daily snapshot: MongoDB JSONL zip + private evidence files, kept 7 days.
+
+    ``db`` is the main application database; ``folder`` is the data root that
+    holds ``users/`` and ``tenants/`` evidence trees next to ``backups/``.
+    """
     folder = Path(folder).resolve()
-    db = Path(db).resolve()
     evidence = Path(evidence).resolve()
     root = folder / "backups"
-    root.mkdir(exist_ok=True)
+    root.mkdir(parents=True, exist_ok=True)
     stamp = now() // DAY
     target = root / f"daily-{stamp}"
     if target.exists():
@@ -367,33 +407,24 @@ def backup(folder, evidence, db):
     with tempfile.TemporaryDirectory(dir=root) as temp:
         stage = Path(temp) / "snapshot"
         stage.mkdir()
-        jobs = [
-            (Path("owner/telegram.db"), db, evidence),
-            (Path("members.db"), folder / "members.db", None),
-        ]
-        for user_db in folder.glob("users/*/telegram.db"):
-            jobs.append(
-                (Path("users") / user_db.parent.name / "telegram.db", user_db, user_db.parent / "evidence")
-            )
-        for rel, source, files in jobs:
-            dest = stage / rel
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            src = sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)
-            out = sqlite3.connect(dest)
-            try:
-                src.backup(out)
-                if out.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
-                    raise ValueError("Backup corrupt")
-            finally:
-                src.close()
-                out.close()
-            if files is None or not files.is_dir():
+        data = export_cluster_zip(db.client, db.name)
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            if archive.testzip() is not None:
+                raise ValueError("Backup corrupt")
+        (stage / "mongodb.zip").write_bytes(data)
+        trees = [("owner", evidence)]
+        for user_ev in sorted(folder.glob("users/*/evidence")):
+            trees.append((f"users/{user_ev.parent.name}", user_ev))
+        for tenant_ev in sorted(folder.glob("tenants/*/evidence")):
+            trees.append((f"tenants/{tenant_ev.parent.name}", tenant_ev))
+        for label, files in trees:
+            if not files.is_dir():
                 continue
             if root.is_relative_to(files.resolve()):
                 raise ValueError("Unsafe backup path")
-            for file in files.glob("*/*"):
+            for file in files.rglob("*"):
                 if file.is_file() and file.resolve().is_relative_to(files.resolve()):
-                    copy = dest.parent / "evidence" / file.relative_to(files)
+                    copy = stage / "evidence" / label / file.relative_to(files)
                     copy.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copyfile(file, copy)
         stage.rename(target)
@@ -413,22 +444,32 @@ async def run_jobs(l, bot, owner, db, evidence, billing=None, *, simulator=None)
                 billing.crypto_expire()
                 await billing.follow_up()
             except Exception:
-                l.event("billing_worker_error")
+                _event_best_effort(l, "billing_worker_error")
             await asyncio.sleep(60)
 
     async def routine():
         while True:
+            # Sections are isolated: a scan (or purge/backup) failure must not
+            # skip the others, and heartbeats measure loop liveness even when
+            # one workspace keeps failing its scans.
             try:
                 l.reminders()
-                l.sql("DELETE FROM events WHERE at<?", (now() - 30 * DAY,))
+                l.prune_events(now() - 30 * DAY)
                 # Preserve done=-1 (ambiguous timeout / exhausted retries) for owner review.
-                l.sql("DELETE FROM queue WHERE done IN (1,2) AND due<?", (now() - 7 * DAY,))
-                await scan(l, owner, simulator=simulator, owner_db=db, owner_evidence=evidence)
-                l.sql("INSERT OR REPLACE INTO health VALUES('scheduler',?)", (now(),))
-                await asyncio.to_thread(backup, l.folder, evidence, db)
-                l.sql("INSERT OR REPLACE INTO health VALUES('backup',?)", (now(),))
+                l.prune_queue(now() - 7 * DAY)
             except Exception:
-                l.event("scheduler_error")
+                _event_best_effort(l, "scheduler_error")
+            _scheduler_heartbeat(l)
+            try:
+                await scan(l, owner, simulator=simulator, owner_db=db, owner_evidence=evidence)
+            except Exception:
+                _event_best_effort(l, "scheduler_error")
+            _scheduler_heartbeat(l)
+            try:
+                await asyncio.to_thread(backup, Path(evidence).resolve().parent, evidence, db)
+                l.set_health("backup")
+            except Exception:
+                _event_best_effort(l, "backup_error")
             await asyncio.sleep(60)
 
     async def dispatch():
@@ -437,14 +478,15 @@ async def run_jobs(l, bot, owner, db, evidence, billing=None, *, simulator=None)
         while True:
             try:
                 await deliver(l, bot, owner)
-                if (
-                    clock() - last_heartbeat >= 15
-                    or not l.sql("SELECT 1 FROM health WHERE name='dispatcher'").fetchone()
-                ):
-                    l.sql("INSERT OR REPLACE INTO health VALUES('dispatcher',?)", (now(),))
-                    last_heartbeat = clock()
             except Exception:
-                l.event("queue_error")
+                _event_best_effort(l, "queue_error")
+            # Heartbeat measures loop liveness, independent of delivery success.
+            try:
+                if clock() - last_heartbeat >= 15 or l.health_at("dispatcher") is None:
+                    l.set_health("dispatcher")
+                    last_heartbeat = clock()
+            except Exception:  # noqa: BLE001 - retried on the next iteration
+                pass
             await asyncio.sleep(1)
 
     jobs = [routine(), dispatch()]

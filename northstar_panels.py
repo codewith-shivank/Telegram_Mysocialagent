@@ -1,6 +1,5 @@
 """Native Telegram counterparts of the MySocialAgent panels, localization, and command guide."""
 
-import json
 import os
 import re
 import sys
@@ -29,11 +28,12 @@ from commands import (
 )
 from i18n import LANGUAGES, normalize_lang, t
 from northstar_cards import AMBER, BLUE, GREEN, INK, RED, Card
-from watches import watch_counts
+from mongo_db import ping_client
+from watches import latest_watch_activity, watch_counts
 
 TEMPLATE = (
     "TELEGRAM_BOT_TOKEN=\nTELEGRAM_ADMIN_ID=\n"
-    "TELEGRAM_DATABASE_PATH=private-data/telegram.db\n"
+    "MONGODB_URI=mongodb://localhost:27017\nMONGODB_DB=mysocialagent\n"
     "EVIDENCE_DIRECTORY=private-data/evidence\nBOT_TIMEZONE=Asia/Kolkata"
 )
 
@@ -84,22 +84,13 @@ def keyboard(buttons, stamp, widths):
 class NorthstarPanels:
     def __init__(self, ui):
         self.ui = ui
-        self.conn = ui.store.conn
-        self.conn.execute(
-            "CREATE TABLE IF NOT EXISTS panel_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
-        )
-        self.conn.commit()
         self.events = deque(maxlen=80)
 
     def get(self, key, default):
-        row = self.conn.execute("SELECT value FROM panel_settings WHERE key=?", (key,)).fetchone()
-        return json.loads(row[0]) if row else default
+        return self.ui.store.kv_get(key, default)
 
     def put(self, key, value):
-        with self.conn:
-            self.conn.execute(
-                "INSERT OR REPLACE INTO panel_settings VALUES (?,?)", (key, json.dumps(value))
-            )
+        self.ui.store.kv_set(key, value)
 
     def lang(self):
         if getattr(self.ui, "service", None):
@@ -114,7 +105,7 @@ class NorthstarPanels:
         self.events.append((datetime.now(self.ui.zone).strftime("%H:%M:%S"), level, message))
 
     def check(self):
-        ok = self.conn.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+        ok = ping_client(self.ui.store.db.client)
         self.event("INFO" if ok else "ERR", "Database OK" if ok else "Database check failed")
         self.event(
             "INFO" if self.ui.store.root.is_dir() else "WARN",
@@ -137,7 +128,10 @@ class NorthstarPanels:
             state["allowed"] = {
                 code for _, code in buttons if not code.startswith(("url:", "copy:"))
             }
-        options = dict(reply_markup=markup, parse_mode="HTML" if (card or animation_path) else None)
+        html_body = bool(card or animation_path) or bool(
+            re.search(r"</?(b|i|code|strong|em|blockquote|u|s|a\s)[ >/]", body)
+        )
+        options = dict(reply_markup=markup, parse_mode="HTML" if html_body else None)
         if animation_path and Path(animation_path).is_file() and len(body.encode("utf-16-le")) <= 2048:
             try:
                 raw_gif = Path(animation_path).read_bytes()
@@ -164,7 +158,7 @@ class NorthstarPanels:
                     await msg.reply_photo(photo, caption=body, filename="northstar.jpg", **options)
             except (OSError, ValueError, BadRequest):
                 self.event("WARN", "Card unavailable. Sent the text panel.")
-                body = f"<b>{'MySocialAgent' if self.ui.service else 'NORTHSTAR'} / {card.section}</b>\n{escape(card.title)}\n\n{body}"
+                body = f"<b>MySocialAgent / {card.section}</b>\n{escape(card.title)}\n\n{body}"
             else:
                 state["stamp"] = stamp
                 return
@@ -220,11 +214,7 @@ class NorthstarPanels:
         masked = (uid[:4] if len(uid) > 6 else "") + "••••" + uid[-2:]
         since = self.get("first_seen", None)
         if not since:
-            first = self.conn.execute("""
-                SELECT min(t) FROM (SELECT min(created) t FROM cases
-                    UNION ALL SELECT min(observed) FROM monitor_events
-                    UNION ALL SELECT min(created) FROM meta_drafts)
-            """).fetchone()[0]
+            first = self.ui.store.earliest_activity()
             date = (
                 datetime.fromisoformat(first).astimezone(self.ui.zone)
                 if first
@@ -232,15 +222,13 @@ class NorthstarPanels:
             )
             since = date.strftime("%d %b %Y").upper()
             self.put("first_seen", since)
-        manual_counts = dict(self.conn.execute("SELECT status, count(*) FROM monitors GROUP BY status"))
-        wcounts = watch_counts(self.conn)
+        manual_counts = self.ui.store.monitor_counts()
+        wcounts = watch_counts(self.ui.store.db, self.ui.store.tenant)
         live = manual_counts.get("ACTIVE", 0) + wcounts["live"]
         unknown = manual_counts.get("UNKNOWN", 0) + wcounts["unknown"]
         down = manual_counts.get("UNAVAILABLE", 0) + wcounts["down"]
         total = sum(manual_counts.values()) + wcounts["total"]
-        cases, files = self.conn.execute(
-            "SELECT (SELECT count(*) FROM cases), (SELECT count(*) FROM evidence)"
-        ).fetchone()
+        _, cases, files = self.ui.store.counts()
         role = "OWNER" if self.ui.allow_meta else "PRIVATE USER"
         access = "LIFETIME" if self.ui.allow_meta else "PRIVATE CHAT"
         days_left = "∞"
@@ -280,11 +268,9 @@ class NorthstarPanels:
             else:
                 alerts = "Enabled"
         uptime = int(time.monotonic() - self.ui.started)
-        latest_watch = self.conn.execute(
-            "SELECT interval_sec, latency_ms, last_attempt FROM watches WHERE removed=0 ORDER BY last_attempt DESC LIMIT 1"
-        ).fetchone()
+        latest_watch = latest_watch_activity(self.ui.store.db, self.ui.store.tenant)
         measured_ms = api_ms if api_ms is not None else (latest_watch[1] if latest_watch else None)
-        latency = f" · ⚡ {measured_ms} ms" if measured_ms is not None else ""
+        latency = f" · {measured_ms} ms" if measured_ms is not None else ""
         cycle = f"{latest_watch[0]}s" if latest_watch and latest_watch[0] == 30 else (
             f"{latest_watch[0] // 60}m" if latest_watch else (
                 f"{self.ui.instagram.interval // 60}m" if linked else "—"
@@ -296,19 +282,19 @@ class NorthstarPanels:
             f"{t(lang, 'home_title')}\n"
             + (f"\n{escape(notice)}\n" if notice else "")
             + f"\n{t(lang, 'home_account')}\n"
-            f"👤 <code>{masked}</code> · {escape(name)}\n"
-            f"🏅 {role} · {access.title()} ({days_left}) · {quota_text}\n\n"
+            f"{escape(name)} · <code>{masked}</code>\n"
+            f"{role} · {access.title()} ({days_left}) · {quota_text}\n\n"
             f"{t(lang, 'home_watchlist')}\n"
-            f"📦 Monitoring · <b>{total}</b> target{'s' if total != 1 else ''} · ⏱ {cycle}\n"
-            f"🟢 Live: {live} · 🟡 Unknown: {unknown} · 🔴 Down: {down}\n"
-            f"📉 Removed: {wcounts['removed_events']} · 📈 Recovered: {wcounts['recovered_events']} · 🔔 {alerts}\n\n"
+            f"Monitoring <b>{total}</b> target{'s' if total != 1 else ''}"
+            + (f" · checked every {cycle}\n" if cycle != "—" else "\n")
+            + f"🟢 Live: {live} · 🟡 Unknown: {unknown} · 🔴 Down: {down}\n"
+            f"Removed {wcounts['removed_events']} · Recovered {wcounts['recovered_events']} · Alerts {alerts}\n\n"
             f"{t(lang, 'home_system')}\n"
-            f"🔒 ONLINE{latency} · {uptime // 60}m {uptime % 60}s uptime\n"
-            "🟢 DATABASE CONNECTED\n"
-            f"📁 Cases: {cases} · 📎 Evidence: {files}\n"
+            f"● ONLINE{latency} · up {uptime // 60}m {uptime % 60}s\n"
+            f"DATABASE CONNECTED · Cases {cases} · Evidence {files}\n"
             + (f"\n{t(lang, 'home_waiting')}\n" if not total else "")
-            + "\n/cmd · /plans · /mystatus · /support"
-            + (" · /admin" if self.ui.allow_meta and self.ui.service else "")
+            + "\n<code>/cmd · /plans · /mystatus · /support</code>"
+            + (" · <code>/admin</code>" if self.ui.allow_meta and self.ui.service else "")
         )
         caption = _truncate_html(caption, 980)
         await show(caption, buttons, card=card, animation_path=gif or None)
@@ -442,6 +428,7 @@ class NorthstarPanels:
             )
             owner_ok = bool(re.fullmatch(r"[1-9]\d*", os.getenv("TELEGRAM_ADMIN_ID", "")))
             valid = token_ok and owner_ok
+            db_ok = ping_client(self.ui.store.db.client)
             if action == "env:validate":
                 notice = (
                     "✓ Loaded key formats validated." if valid else "Check the invalid keys above."
@@ -450,7 +437,7 @@ class NorthstarPanels:
                 "<b>─── REQUIRED KEYS ───</b>\n"
                 f"{'✅' if token_ok else '❌'} TELEGRAM_BOT_TOKEN · {'Configured' if token_ok else 'Invalid'}\n"
                 f"{'✅' if owner_ok else '❌'} TELEGRAM_ADMIN_ID · {'Configured' if owner_ok else 'Invalid'}\n"
-                "✅ SQLite · Connected\n"
+                f"{'✅' if db_ok else '❌'} MongoDB · {'Connected' if db_ok else 'Unavailable'}\n"
                 "🔒 Long polling · No webhook needed\n\n"
                 f"<b>─── BLANK .ENV TEMPLATE ───</b>\n<pre>{TEMPLATE}</pre>\n"
                 "Checks use loaded settings. Edit .env.telegram locally and restart. Never send credentials in chat."
@@ -504,7 +491,7 @@ class NorthstarPanels:
             widths = (4,) + ((len(pages),) if pages else ()) + (2,)
             buttons += [("✓ Re-run Check", "log:check"), ("Clear Logs", "log:clear")]
             if self.ui.allow_meta:
-                buttons.append(("🔑 Env Recovery", "recover"))
+                buttons.append(("Env Recovery", "recover"))
                 widths += (2,)
             errors = counts["ERR"]
             await show(
@@ -536,7 +523,7 @@ class NorthstarPanels:
                 ("📱 WA Presence", "wpresence"),
             ]
             if self.ui.allow_meta:
-                buttons += [("🔑 Env Recovery", "recover"), ("Open Meta Case", "meta")]
+                buttons += [("Env Recovery", "recover"), ("Open Meta Case", "meta")]
             await show(
                 f"{t(lang, 'extras_title')}\n\nEvidence tools, exports, diagnostics, WhatsApp presence capability and branded add-ons.",
                 buttons + back,
@@ -547,7 +534,7 @@ class NorthstarPanels:
             await show(
                 f"{t(lang, 'developer_title')}\n\n"
                 "MySocialAgent · Private monitoring & evidence suite\n"
-                f"Stack: Python {sys.version_info.major}.{sys.version_info.minor} · python-telegram-bot · asyncio · SQLite · Starlette\n"
+                f"Stack: Python {sys.version_info.major}.{sys.version_info.minor} · python-telegram-bot · asyncio · MongoDB · Starlette\n"
                 "Mode: Local / Sandbox (no credentials exposed; use Support for contact).",
                 [(t(lang, "btn_support"), "support"), (t(lang, "btn_commands"), "cmd:guide")] + back,
             )

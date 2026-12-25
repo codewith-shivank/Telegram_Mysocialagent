@@ -8,7 +8,6 @@ import json
 import logging
 import os
 import re
-import sqlite3
 import sys
 import time
 from collections import OrderedDict, deque
@@ -20,6 +19,7 @@ from reportlab.lib.styles import ParagraphStyle
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer
+from pymongo.errors import PyMongoError
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatAction
 from telegram.ext import Application, TypeHandler
@@ -32,6 +32,7 @@ from instagram_monitor import InstagramMonitor
 from member_panels import MemberPanels
 from membership import Denied, Ledger, enabled, now as ledger_now, trial_config
 from meta_workflow import MetaWorkflow
+from mongo_db import MongoUnavailable, export_tenant_zip, get_database, ping_client
 from northstar_panels import NorthstarPanels
 from providers import platform_capabilities, run_provider_check
 from settings import load_settings
@@ -42,14 +43,18 @@ from watches import (
     add_watch,
     duration_str,
     get_watch,
+    get_watch_by_key,
+    list_watch_events,
     list_watches,
     local_str,
     parse_target,
+    recent_watch_alerts,
     record_check_result,
     remove_watch,
     resolve_remove_candidates,
     toggle_pause_watch,
     utc_str,
+    watch_counts,
 )
 
 HOME = [
@@ -62,12 +67,12 @@ HOME = [
     ("⌨ Commands", "cmd"),
     ("🌐 Language", "language"),
     ("➤ Invite & earn", "invite"),
-    ("👨‍💻 Developer", "developer"),
+    ("Developer", "developer"),
     ("🎧 Support", "support"),
     ("⟳ Refresh", "home"),
 ]
 
-NAV = [("❌ Cancel / Home", "home")]
+NAV = [("Cancel / Home", "home")]
 
 
 def authorized(update, admin):
@@ -242,11 +247,10 @@ class Interface:
                 )
 
             def _watch_dict(row):
-                cols = [d[0] for d in self.store.conn.execute("SELECT * FROM watches LIMIT 0").description]
-                return dict(zip(cols, row))
+                return dict(row)
 
             def _watch(wid):
-                row = get_watch(self.store.conn, wid)
+                row = get_watch(self.store.db, self.store.tenant, wid)
                 if not row:
                     raise ValueError("Watch unavailable.")
                 return _watch_dict(row)
@@ -264,33 +268,44 @@ class Interface:
                 return 3600
 
             async def _show_watch_detail(wid, notice=""):
-                row = get_watch(self.store.conn, wid)
+                row = get_watch(self.store.db, self.store.tenant, wid)
                 if not row:
                     raise ValueError("Watch unavailable.")
                 w = _watch_dict(row)
                 now_ts = ledger_now()
-                events = self.store.conn.execute(
-                    "SELECT event_type, to_state, occurred_at, summary FROM watch_events WHERE watch_id=? ORDER BY id DESC LIMIT 5",
-                    (wid,),
-                ).fetchall()
+                events = list_watch_events(self.store.db, self.store.tenant, wid, limit=5)
                 ev_lines = [
-                    f"• {et} → {ts} · {utc_str(at)}" for et, ts, at, _ in events
-                ] or ["No transition events yet."]
+                    f"• {e['event_type']} → {e['to_state']} · {utc_str(e['occurred_at'])}"
+                    for e in events
+                ] or ["No status changes yet. Results appear here after checks run."]
                 paused_state = "Paused (expired)" if w["expiry_paused"] else ("Paused" if w["paused"] else "Active")
                 if w["removed"]:
                     paused_state = "Removed"
+                gloss = {
+                    "ACTIVE": "confirmed live",
+                    "UNAVAILABLE": "confirmed unavailable",
+                    "UNKNOWN": "not confirmed at last check",
+                    "PENDING": "waiting for first check",
+                    "UNSUPPORTED": "automatic checks not supported for this source",
+                }.get(w["status"], "")
+                status_line = (
+                    f"Status <b>{w['status']}</b>"
+                    + (f" — {gloss}" if gloss else "")
+                    + f" · {paused_state}"
+                )
                 lines = [
-                    f"🎯 Watch #{w['id']} · {w['display_label']}",
-                    f"Platform: {PLATFORMS.get(w['platform'], (w['platform'],))[0]} ({TARGET_TYPE_LABELS.get(w['target_type'], w['target_type'])})",
-                    f"Source: {w['handle_or_url']}",
-                    f"Confirmed state: <b>{w['status']}</b> · Schedule: {paused_state}",
-                    f"Latest raw result: {w['latest_result']} · Latency: {str(w['latency_ms']) + ' ms' if w['latency_ms'] is not None else '—'}",
-                    f"Time in state: {duration_str(now_ts - w['state_since'])}",
-                    f"Last attempt: {utc_str(w['last_attempt'])} ({local_str(w['last_attempt'], self.zone)})",
-                    f"Last successful check: {utc_str(w['last_success'])}",
-                    f"Next eligible check: {utc_str(w['next_due'])}",
+                    f"<b>Watch #{w['id']}</b> · {escape(w['display_label'])}",
+                    f"{PLATFORMS.get(w['platform'], (w['platform'],))[0]} · {TARGET_TYPE_LABELS.get(w['target_type'], w['target_type'])}",
+                    f"<code>{escape(w['handle_or_url'])}</code>",
                     "",
-                    "Recent history:",
+                    status_line,
+                    f"Latest result {w['latest_result']} · Latency {str(w['latency_ms']) + ' ms' if w['latency_ms'] is not None else '—'}",
+                    f"Time in state {duration_str(now_ts - w['state_since'])}",
+                    f"Last attempt {utc_str(w['last_attempt'])} ({local_str(w['last_attempt'], self.zone)})",
+                    f"Last successful check {utc_str(w['last_success'])}",
+                    f"Next eligible check {utc_str(w['next_due'])}",
+                    "",
+                    "Recent transitions:",
                     *ev_lines,
                 ]
                 if notice:
@@ -304,6 +319,37 @@ class Interface:
                     ]
                 btns.append((t(lang, "btn_back"), "monitor"))
                 await show("\n".join(lines), btns, widths=(2, 2))
+
+            async def _offer_watch_draft(parsed):
+                """Platform/type/review steps for a watch draft.
+
+                Shared by the guided wizard and direct ``/add <url>`` so both
+                handle ambiguous and needs-type parses (which carry no
+                ``target_type``/``canonical_key``) instead of crashing.
+                """
+                if parsed.get("ambiguous"):
+                    btns = [
+                        (f"{label} ({'Ready' if platform_capabilities(p, types[0])[0] else 'Limited'})", f"wplat:{p}")
+                        for p, (label, types) in PLATFORMS.items()
+                        if p != "whatsapp_presence"
+                    ]
+                    await show(t(lang, "add_platform_prompt", target=escape(parsed["handle_or_url"])), btns + NAV, widths=(2, 2, 2))
+                elif parsed.get("needs_type"):
+                    p = parsed["platform"]
+                    btns = [(TARGET_TYPE_LABELS[tt], f"wtype:{tt}") for tt in PLATFORMS[p][1]]
+                    await show(t(lang, "add_type_prompt", platform=PLATFORMS[p][0]), btns + NAV, widths=(2,))
+                else:
+                    cap_ok, cap_note = platform_capabilities(parsed["platform"], parsed["target_type"])
+                    interval_sec = _effective_interval()
+                    await show(
+                        f"{t(lang, 'add_review_title')}\n\n"
+                        f"Source: {parsed['handle_or_url']}\n"
+                        f"Platform: {PLATFORMS[parsed['platform']][0]} · {TARGET_TYPE_LABELS[parsed['target_type']]}\n"
+                        f"Mode: Scheduled watch · Interval: {interval_sec // 60} min\n"
+                        f"Provider status: {'Authorized' if cap_ok else 'Simulated / Limited'} ({cap_note})",
+                        [(t(lang, "btn_confirm"), "wconfirm"), (t(lang, "btn_edit"), "wedit"), (t(lang, "btn_cancel"), "home")],
+                        widths=(2, 1),
+                    )
 
             if unknown_cmd:
                 await home(t(lang, "unknown_command", cmd=unknown_cmd))
@@ -326,12 +372,7 @@ class Interface:
                     await home()
             elif action == "dashboard":
                 cases, attachments, monitors = self.store.dashboard()
-                recent_alerts = self.store.conn.execute(
-                    """SELECT w.display_label, e.event_type, e.occurred_at
-                       FROM watch_events e LEFT JOIN watches w ON w.id=e.watch_id
-                       WHERE e.event_type IN ('REMOVED','RECOVERED','BASELINE')
-                       ORDER BY e.id DESC LIMIT 6"""
-                ).fetchall()
+                recent_alerts = recent_watch_alerts(self.store.db, self.store.tenant, limit=6)
                 alert_lines = [
                     f"• {lbl or 'Watch'}: {et} · {utc_str(at)}"
                     for lbl, et, at in recent_alerts
@@ -344,11 +385,7 @@ class Interface:
                     f"Watched accounts: {len(monitors)}",
                     f"Uptime: {int(time.monotonic() - self.started)} seconds",
                     "Database: "
-                    + (
-                        "OK"
-                        if self.store.conn.execute("PRAGMA quick_check").fetchone()[0] == "ok"
-                        else "ERROR"
-                    ),
+                    + ("OK" if ping_client(self.store.db.client) else "ERROR"),
                     "",
                     "Recent alerts:",
                     *alert_lines,
@@ -363,28 +400,28 @@ class Interface:
                     "Storage · Private to this chat\n"
                     "Telegram bot chats are not end-to-end encrypted.",
                     [
-                        ("🌐 Language", "language"),
-                        ("🔔 Notifications", "notifications"),
-                        ("📡 System Status", "status"),
-                        ("🪪 My Status", "mystatus"),
-                        ("➤ Invite & earn", "invite"),
-                        ("⌨ Commands", "cmd"),
+                        ("Language", "language"),
+                        ("Notifications", "notifications"),
+                        ("System Status", "status"),
+                        ("My Status", "mystatus"),
+                        ("Invite & earn", "invite"),
+                        ("Commands", "cmd"),
                     ]
-                    + ([("🔑 Env Recovery", "recover")] if self.allow_meta else [])
+                    + ([("Env Recovery", "recover")] if self.allow_meta else [])
                     + [("Download database backup", "backupdb"), (t(lang, "btn_back"), "home")],
                     widths=(2, 2, 2, 2),
                 )
             elif action in ("plans", "mystatus"):
                 await show(
-                    "💎 MEMBERSHIP\n\n"
-                    f"Plan: {'OWNER · Lifetime' if self.allow_meta else 'PRIVATE USER'}\n"
-                    "Watchlist capacity is managed locally\n"
-                    "Storage and evidence remain subject to local disk limits.",
+                    "<b>Membership</b>\n\n"
+                    f"Plan: {'Owner · Lifetime' if self.allow_meta else 'Private workspace'}\n"
+                    "Watchlist capacity is managed on this bot.\n"
+                    "Storage and evidence are limited by the server disk.",
                     [("Dashboard", "dashboard"), ("Home", "home")],
                 )
             elif action == "status":
                 _, _, monitors = self.store.dashboard()
-                db_ok = self.store.conn.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+                db_ok = ping_client(self.store.db.client)
                 linked = ""
                 if self.allow_linked_instagram:
                     linked = "\nInstagram: disabled"
@@ -396,25 +433,18 @@ class Interface:
                             else "\nInstagram: missing token"
                         )
                 await show(
-                    "✦ MYSOCIALAGENT / STATUS\n\n"
+                    "MYSOCIALAGENT / STATUS\n\n"
                     f"{'🟢' if db_ok else '🔴'} Database: {'CONNECTED' if db_ok else 'CHECK FAILED'}\n"
-                    f"⏱ Uptime: {int(time.monotonic() - self.started)}s\n"
-                    f"🐍 Python: {sys.version_info.major}.{sys.version_info.minor}\n"
-                    f"🎯 Watchlist: {len(monitors)} targets\n"
+                    f"Uptime: {int(time.monotonic() - self.started)}s\n"
+                    f"Python: {sys.version_info.major}.{sys.version_info.minor}\n"
+                    f"Watchlist: {len(monitors)} targets\n"
                     "Mode: Telegram long polling" + linked,
                     [("Refresh", "status"), ("Logs", "logs"), ("Home", "home")],
                 )
             elif action == "backupdb":
                 await self.typing(ctx, chat_id)
-                backup = sqlite3.connect(":memory:")
-                try:
-                    self.store.conn.backup(backup)
-                    if backup.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
-                        raise ValueError("Backup integrity failure")
-                    data = backup.serialize()
-                finally:
-                    backup.close()
-                await msg.reply_document(data, filename="evidence-database-backup.db")
+                data = export_tenant_zip(self.store.db, self.store.tenant)
+                await msg.reply_document(data, filename="evidence-database-backup.zip")
                 await show(
                     "Database backup delivered. Evidence files are not included; back up the evidence folder separately.",
                     [("Settings", "settings"), ("Home", "home")],
@@ -443,26 +473,21 @@ class Interface:
                 if action.startswith("watch:"):
                     _, action, page = action.split(":")
                     offset = max(0, int(page))
-                rows = self.store.conn.execute(
-                    "SELECT username,status,observed FROM "
-                    + (
-                        "monitor_events ORDER BY id DESC"
-                        if action == "monitorhistory"
-                        else "monitors ORDER BY username"
-                    )
-                    + " LIMIT 21 OFFSET ?",
-                    (offset,),
-                ).fetchall()
                 history = action == "monitorhistory"
-                sched = [] if history else list_watches(self.store.conn, 0, 10)
-                lines = ["✦ MYSOCIALAGENT / " + ("HISTORY" if history else "MY TARGETS")]
+                rows = (
+                    self.store.list_monitor_events(offset=offset, limit=21)
+                    if history
+                    else self.store.list_monitors(offset=offset, limit=21)
+                )
+                sched = [] if history else list_watches(self.store.db, self.store.tenant, 0, 10)
+                lines = ["MYSOCIALAGENT / " + ("HISTORY" if history else "MY TARGETS")]
                 if sched:
                     w_icons = {"ACTIVE": "🟢", "UNAVAILABLE": "🔴", "UNKNOWN": "🟡", "PENDING": "⏳", "UNSUPPORTED": "⚪"}
                     lines += ["Scheduled watches:"]
                     for wrow in sched:
                         w = _watch_dict(wrow)
                         pflag = " [paused]" if (w["paused"] or w["expiry_paused"]) else ""
-                        lines.append(f"{w_icons.get(w['status'], '•')} #{w['id']} · {w['display_label']} ({w['platform']}){pflag}")
+                        lines.append(f"{w_icons.get(w['status'], '•')} #{w['id']} · {w['display_label']} ({w['platform']}) — {w['status']}{pflag}")
                     lines.append("")
                 if rows:
                     icons = {"ACTIVE": "🟢", "UNKNOWN": "🟡", "UNAVAILABLE": "🔴"}
@@ -473,9 +498,9 @@ class Interface:
                     ]
                 elif not sched:
                     lines.append(
-                        "No observations yet."
+                        "No observations recorded yet."
                         if history
-                        else "Your watchlist is empty. Tap Add or send /add."
+                        else "Nothing here yet. Tap Add to create a watch or record an observation."
                     )
                 buttons = [(t(lang, "btn_add"), "watch:add"), (t(lang, "btn_remove"), "remove_monitor")]
                 buttons += [("My Targets", "monitor") if history else ("History", "monitorhistory")]
@@ -508,14 +533,14 @@ class Interface:
                     )
                 else:
                     outcome, latency_ms = await run_provider_check(w)
-                    event = record_check_result(self.store.conn, wid, outcome, now_ts, latency_ms=latency_ms)
+                    event = record_check_result(self.store.db, self.store.tenant, wid, outcome, now_ts, latency_ms=latency_ms)
                     if event and self.service:
                         from workers import enqueue_watch_alerts
                         enqueue_watch_alerts(self.service.l, self.admin, event, is_owner=self.allow_meta)
                     await _show_watch_detail(wid, f"✓ Checked now ({outcome.state} · {latency_ms} ms)")
             elif action.startswith("wpause:"):
                 wid = int(action.split(":")[1])
-                paused = toggle_pause_watch(self.store.conn, wid, ledger_now())
+                paused = toggle_pause_watch(self.store.db, self.store.tenant, wid, ledger_now())
                 await _show_watch_detail(wid, "⏸ Watch paused." if paused else "▶ Watch resumed.")
             elif action.startswith("wrem:"):
                 wid = int(action.split(":")[1])
@@ -526,7 +551,7 @@ class Interface:
                 )
             elif action.startswith("wremok:"):
                 wid = int(action.split(":")[1])
-                remove_watch(self.store.conn, wid, ledger_now())
+                remove_watch(self.store.db, self.store.tenant, wid, ledger_now())
                 await home(t(lang, "remove_done", wid=wid))
             elif action.startswith("wrempick:"):
                 _, kind, target = action.split(":", 2)
@@ -554,6 +579,9 @@ class Interface:
                     draft["parsed"] = parse_target(draft["raw"], platform=draft["platform"])
                 elif action.startswith("wtype:"):
                     draft["target_type"] = action.split(":", 1)[1]
+                    # The needs-type path reaches here without a prior wplat tap,
+                    # so fall back to the platform inferred during draft creation.
+                    draft["platform"] = draft.get("platform") or draft["parsed"].get("platform")
                     draft["parsed"] = parse_target(
                         draft["raw"], platform=draft["platform"], target_type=draft["target_type"]
                     )
@@ -575,14 +603,15 @@ class Interface:
                     # Recheck quota, permissions & duplicates at confirmation
                     if self.service and not self.allow_meta:
                         aq = self.service.l.auto_quota(self.admin)
-                        active_used = self.store.conn.execute("SELECT count(*) FROM watches WHERE removed=0").fetchone()[0]
+                        active_used = watch_counts(self.store.db, self.store.tenant)["total"]
                         if not aq["unlimited"] and active_used >= aq["max_watches"]:
                             raise Denied(f"{aq['tier']} watch limit reached ({aq['max_watches']}). See /plans.")
                         if aq["allowed_platforms"] is not None and parsed["platform"] not in aq["allowed_platforms"]:
                             raise Denied(f"{parsed['platform'].title()} is not included in {aq['tier']}.")
                     interval_sec = _effective_interval()
                     wid, created = add_watch(
-                        self.store.conn,
+                        self.store.db,
+                        self.store.tenant,
                         parsed,
                         interval_sec,
                         ledger_now(),
@@ -597,12 +626,10 @@ class Interface:
                 # Show review card
                 cap_ok, cap_note = platform_capabilities(parsed["platform"], parsed["target_type"])
                 interval_sec = _effective_interval()
-                existing = self.store.conn.execute(
-                    "SELECT id FROM watches WHERE canonical_key=? AND removed=0", (parsed["canonical_key"],)
-                ).fetchone()
+                existing = get_watch_by_key(self.store.db, self.store.tenant, parsed["canonical_key"])
                 if existing:
                     state.clear()
-                    await _show_watch_detail(existing[0], t(lang, "add_duplicate", wid=existing[0]))
+                    await _show_watch_detail(existing["id"], t(lang, "add_duplicate", wid=existing["id"]))
                     return
                 await show(
                     f"{t(lang, 'add_review_title')}\n\n"
@@ -632,9 +659,7 @@ class Interface:
                 await self.typing(ctx, chat_id)
                 result, _ = await self.instagram.check()
                 if self.service and result in ("OK", "UNKNOWN"):
-                    self.service.l.sql(
-                        "UPDATE members SET checks=checks+1 WHERE uid=?", (self.admin,)
-                    )
+                    self.service.l.increment_checks(self.admin)
                 descriptions = {
                     "disabled": "Not configured or disabled.",
                     "waiting": "A check is not due yet; the minimum interval or backoff still applies.",
@@ -650,9 +675,7 @@ class Interface:
                     ],
                 )
             elif action == "ighistory" and self.allow_linked_instagram:
-                rows = self.store.conn.execute(
-                    "SELECT observed,username,followers,following,posts FROM instagram_snapshots ORDER BY id DESC LIMIT 15"
-                ).fetchall()
+                rows = self.store.ig_snapshots(limit=15)
                 lines = ["Linked account snapshot history (UTC):"] + [
                     f"{date} · @{name} · followers {followers if followers is not None else '?'} · following {following if following is not None else '?'} · posts {posts if posts is not None else '?'}"
                     for date, name, followers, following, posts in rows
@@ -669,29 +692,7 @@ class Interface:
                     parsed = parse_target(value)
                     state["watch_draft"] = {"raw": value, "parsed": parsed}
                     state.pop("mode", None)
-                    if parsed.get("ambiguous"):
-                        btns = [
-                            (f"{label} ({'Ready' if platform_capabilities(p, types[0])[0] else 'Limited'})", f"wplat:{p}")
-                            for p, (label, types) in PLATFORMS.items()
-                            if p != "whatsapp_presence"
-                        ]
-                        await show(t(lang, "add_platform_prompt", target=escape(parsed["handle_or_url"])), btns + NAV, widths=(2, 2, 2))
-                    elif parsed.get("needs_type"):
-                        p = parsed["platform"]
-                        btns = [(TARGET_TYPE_LABELS[tt], f"wtype:{tt}") for tt in PLATFORMS[p][1]]
-                        await show(t(lang, "add_type_prompt", platform=PLATFORMS[p][0]), btns + NAV, widths=(2,))
-                    else:
-                        cap_ok, cap_note = platform_capabilities(parsed["platform"], parsed["target_type"])
-                        interval_sec = _effective_interval()
-                        await show(
-                            f"{t(lang, 'add_review_title')}\n\n"
-                            f"Source: {parsed['handle_or_url']}\n"
-                            f"Platform: {PLATFORMS[parsed['platform']][0]} · {TARGET_TYPE_LABELS[parsed['target_type']]}\n"
-                            f"Mode: Scheduled watch · Interval: {interval_sec // 60} min\n"
-                            f"Provider status: {'Authorized' if cap_ok else 'Simulated / Limited'} ({cap_note})",
-                            [(t(lang, "btn_confirm"), "wconfirm"), (t(lang, "btn_edit"), "wedit"), (t(lang, "btn_cancel"), "home")],
-                            widths=(2, 1),
-                        )
+                    await _offer_watch_draft(parsed)
                     return
                 mode = action or state["mode"]
                 parts = value.split()[1:] if action else value.split()
@@ -710,17 +711,7 @@ class Interface:
                     parsed = parse_target(parts[0])
                     state.clear()
                     state["watch_draft"] = {"raw": parts[0], "parsed": parsed}
-                    cap_ok, cap_note = platform_capabilities(parsed["platform"], parsed["target_type"])
-                    interval_sec = _effective_interval()
-                    await show(
-                        f"{t(lang, 'add_review_title')}\n\n"
-                        f"Source: {parsed['handle_or_url']}\n"
-                        f"Platform: {PLATFORMS[parsed['platform']][0]} · {TARGET_TYPE_LABELS[parsed['target_type']]}\n"
-                        f"Mode: Scheduled watch · Interval: {interval_sec // 60} min\n"
-                        f"Provider status: {'Authorized' if cap_ok else 'Simulated / Limited'} ({cap_note})",
-                        [(t(lang, "btn_confirm"), "wconfirm"), (t(lang, "btn_edit"), "wedit"), (t(lang, "btn_cancel"), "home")],
-                        widths=(2, 1),
-                    )
+                    await _offer_watch_draft(parsed)
                 elif action in ("observe", "remove_monitor") and not parts:
                     state.clear()
                     state["mode"] = mode
@@ -738,21 +729,21 @@ class Interface:
                     self.store.observe(parts[0], status)
                     await home(f"✓ Manual observation saved · {status}")
                 elif mode == "remove_monitor" and len(parts) == 1:
-                    res = resolve_remove_candidates(self.store.conn, parts[0])
+                    res = resolve_remove_candidates(self.store.db, self.store.tenant, parts[0])
                     if res["ambiguous"]:
                         btns = [
-                            (f"Remove Watch #{w[0]} ({w[1]})", f"wrempick:w:{w[0]}")
+                            (f"Remove Watch #{w['id']} ({w['display_label']})", f"wrempick:w:{w['id']}")
                             for w in res["watches"]
                         ] + [
-                            (f"Remove manual @{m[0]}", f"wrempick:m:{m[0]}")
+                            (f"Remove manual @{m['username']}", f"wrempick:m:{m['username']}")
                             for m in res["manuals"]
                         ]
                         await show("Multiple targets match. Choose which one to remove:", btns + NAV)
                     elif res["watches"]:
                         w = res["watches"][0]
                         await show(
-                            t(lang, "remove_confirm", wid=w[0], label=w[1]),
-                            [(t(lang, "btn_confirm"), f"wremok:{w[0]}"), (t(lang, "btn_cancel"), "monitor")],
+                            t(lang, "remove_confirm", wid=w["id"], label=w["display_label"]),
+                            [(t(lang, "btn_confirm"), f"wremok:{w['id']}"), (t(lang, "btn_cancel"), "monitor")],
                         )
                     else:
                         removed = self.store.remove_monitor(parts[0])
@@ -780,10 +771,7 @@ class Interface:
                 )
                 state.clear()
                 state["target"] = target
-                rows = self.store.conn.execute(
-                    "SELECT id FROM cases ORDER BY rowid DESC LIMIT 9 OFFSET ?",
-                    (offset,),
-                ).fetchall()
+                rows = [(cid,) for cid in self.store.list_case_ids(offset=offset, limit=9)]
                 buttons = [(self.store.fields(cid)[0][:50], "pick:" + cid) for (cid,) in rows[:8]]
                 if offset:
                     buttons.append(("Previous", f"page:{offset - 8}"))
@@ -862,10 +850,7 @@ class Interface:
                 elif action in ("exportjson", "exportcsv"):
                     await self.typing(ctx, chat_id)
                     fields = self.store.fields(cid)
-                    evidence = self.store.conn.execute(
-                        "SELECT name,received,bytes,sha256 FROM evidence WHERE cid=? ORDER BY rowid",
-                        (cid,),
-                    ).fetchall()
+                    evidence = self.store.evidence_index(cid)
                     if action == "exportjson":
                         data = json.dumps(
                             {
@@ -1012,23 +997,24 @@ class Interface:
                     await home()
         except Denied as error:
             await msg.reply_text(str(error))
-        except sqlite3.OperationalError:
+        except (PyMongoError, MongoUnavailable):
             self.panels.event("ERR", "Database temporarily unavailable")
             await msg.reply_text(
                 "Storage is temporarily busy or unavailable. Try again in a moment; use /cancel to exit."
             )
-        except (ValueError, IndexError):
+        except (ValueError, IndexError, KeyError):
             await msg.reply_text(
                 "Invalid input. Check the field, filename, size or format and try again. Use /cancel to exit."
             )
 
 
 class PublicRouter:
-    """Give each private Telegram user their own database and evidence directory."""
+    """Give each private Telegram user their own tenant workspace and evidence directory."""
 
-    def __init__(self, admin_ui, base_dir, zone):
+    def __init__(self, admin_ui, base_dir, zone, db=None):
         self.admin_ui = admin_ui
         self.base = Path(base_dir)
+        self.db = db if db is not None else admin_ui.store.db
         self.zone = zone
         self.users = OrderedDict()
         self.service = None
@@ -1047,11 +1033,13 @@ class PublicRouter:
         self.inflight.pop(uid, None)
         for entry in list(self.evicted):
             if entry[0] == uid:
+                # MongoDB client is shared; dropping the cached interface is enough.
                 self.evicted.remove(entry)
-                entry[1].store.conn.close()
 
     def connect(self, ledger):
-        self.service = MemberPanels(ledger, self.admin_ui.admin, self.user_interface)
+        self.service = MemberPanels(
+            ledger, self.admin_ui.admin, self.user_interface, folder=self.base.parent
+        )
         self.admin_ui.service = self.service
         return self.service
 
@@ -1069,10 +1057,9 @@ class PublicRouter:
                 if self.inflight.get(candidate, 0):
                     continue
                 del self.users[candidate]
-                old.store.conn.close()
                 break
         user_dir = self.base / str(uid)
-        store = Store(user_dir / "telegram.db", user_dir / "evidence")
+        store = Store(self.db, f"user:{uid}", user_dir / "evidence")
         ui = Interface(store, uid, self.zone, allow_linked_instagram=False, allow_meta=False)
         ui.service = self.service
         self.users[uid] = ui
@@ -1160,10 +1147,8 @@ class PublicRouter:
             self.unpin(user.id)
 
     def close(self):
-        for ui in self.users.values():
-            ui.store.conn.close()
-        for _, ui in self.evicted:
-            ui.store.conn.close()
+        # Cached interfaces hold no closable connection: the MongoDB client
+        # is shared and closed by main() at shutdown.
         self.users.clear()
         self.evicted.clear()
         self.inflight.clear()
@@ -1171,17 +1156,13 @@ class PublicRouter:
 
 def _prepare_store(args):
     load_settings()
-    db = Path(os.getenv("TELEGRAM_DATABASE_PATH", "private-data/telegram.db")).resolve()
-    if db.name == "members.db" or (
-        os.getenv("PAYMENTS_MODE") == "test" and db.parent.name != "sandbox"
-    ):
-        raise ValueError("Choose a separate evidence database.")
-    if db == Path(os.getenv("STATE_FILE", "monitor.db")).resolve():
-        raise ValueError("Choose a separate Telegram database.")
+    database = get_database()
+    if os.getenv("PAYMENTS_MODE") == "test" and "sandbox" not in database.name:
+        raise ValueError(
+            "Test mode requires a sandbox database: set MONGODB_DB to a name containing 'sandbox'."
+        )
     root = Path(os.getenv("EVIDENCE_DIRECTORY", "private-data/evidence")).resolve()
-    if os.getenv("PAYMENTS_MODE") == "test" and not root.is_relative_to(db.parent):
-        raise ValueError("Use sandbox evidence folder")
-    return db, Store(db, root)
+    return database, Store(database, "main", root)
 
 
 def main():
@@ -1214,23 +1195,18 @@ def main():
         raise
     try:
         if args.init:
-            ledger = Ledger(db.parent)
+            ledger = Ledger(db)
             Billing(ledger)
             return
         if args.backup:
-            with args.backup.open("xb"):
-                pass
-            target = sqlite3.connect(args.backup)
-            try:
-                store.conn.backup(target)
-            finally:
-                target.close()
+            with args.backup.open("xb") as handle:
+                handle.write(export_tenant_zip(db, "main"))
             return
         token, admin = credentials()
         logging.disable(logging.CRITICAL)
         ui = Interface(store, admin, ZoneInfo(os.getenv("BOT_TIMEZONE", "Asia/Kolkata")))
-        router = PublicRouter(ui, db.parent / "users", ui.zone)
-        ledger = Ledger(db.parent)
+        router = PublicRouter(ui, store.root.parent / "users", ui.zone, db=db)
+        ledger = Ledger(db)
         service = router.connect(ledger)
         service.billing = Billing(ledger)
         asyncio.set_event_loop(asyncio.new_event_loop())
@@ -1277,8 +1253,12 @@ def main():
         if "router" in locals():
             router.close()
         if "ledger" in locals():
-            ledger.db.close()
-        store.conn.close()
+            ledger.db.client.close()
+        if "db" in locals():
+            try:
+                db.client.close()
+            except Exception:  # noqa: BLE001 - shutdown cleanup only
+                pass
         if mutex_handle:
             import ctypes
 

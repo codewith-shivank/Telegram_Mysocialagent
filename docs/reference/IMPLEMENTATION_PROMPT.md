@@ -6,7 +6,7 @@ Act as the senior engineer responsible for this existing Python Telegram bot. Im
 
 Read `README.md`, `docs/reference/README.md`, `docs/reference/IMPLEMENTATION_FORM.md`, `docs/OPERATIONS.md`, `docs/LAUNCH.md` and `docs/VERIFICATION.md`. Use the reference comparison's R1–R6 observations as product requirements. Apply the form's explicit selections or its defaults where blank. Record any conflicts or assumptions. The reference's private technology and advertised reliability are unknown. Build an original implementation using this project's stack and assets.
 
-Inspect the command maps and callbacks in `telegram_evidence.py`, `northstar_panels.py` and `member_panels.py`. Trace the storage, membership, monitoring, worker, billing and portal flows before editing. Preserve unrelated local edits. Extend the existing Python, python-telegram-bot, asyncio, SQLite and Starlette services unless an observed limitation justifies a change.
+Inspect the command maps and callbacks in `telegram_evidence.py`, `northstar_panels.py` and `member_panels.py`. Trace the storage, membership, monitoring, worker, billing and portal flows before editing. Preserve unrelated local edits. Extend the existing Python, python-telegram-bot, asyncio, MongoDB and Starlette services unless an observed limitation justifies a change.
 
 Create `docs/FEATURE_STATUS.md` with one row for each command and feature below. Record the starting behavior, implementation location, verification evidence and remaining dependency. Distinguish local functionality, simulated integrations, provider-verified behavior and unavailable features. Keep this file current as you work.
 

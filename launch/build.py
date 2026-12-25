@@ -13,6 +13,7 @@ from PIL import Image, ImageDraw, ImageFont
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 from evidence_store import Store
+from mongo_db import database_name, get_client, tenant_database_name
 from northstar_cards import Card, INK
 
 bot = "Shivannk_Casebot"
@@ -117,7 +118,10 @@ def movie(name, frames):
 
 
 with tempfile.TemporaryDirectory() as root:
-    store = Store(Path(root) / "telegram.db", Path(root) / "files")
+    # Scratch tenant database, dropped at the end: sample data only.
+    client = get_client()
+    scratch_db = client[tenant_database_name(database_name(), "sandbox-launchbuild")]
+    store = Store(scratch_db, "main", Path(root) / "files")
     frames = []
     for i, (status, title, desc) in enumerate(
         [
@@ -126,7 +130,7 @@ with tempfile.TemporaryDirectory() as root:
         ]
     ):
         store.observe("example", status)
-        counts = dict(store.conn.execute("SELECT status,count(*) FROM monitors GROUP BY status"))
+        counts = store.monitor_counts()
         card = Card(
             "SOCIAL MONITOR",
             "Example workspace",
@@ -149,10 +153,7 @@ with tempfile.TemporaryDirectory() as root:
         if i == 0:
             slide(*args).save(HERE / "watchlist.png")
     rows = [
-        f"@{n}   ·   {s}"
-        for n, s in store.conn.execute(
-            "SELECT username,status FROM monitor_events ORDER BY id DESC"
-        )
+        f"@{n}   ·   {s}" for n, s, _ in store.list_monitor_events(limit=100)
     ]
     frames.append(
         slide(
@@ -174,7 +175,7 @@ with tempfile.TemporaryDirectory() as root:
     ] + [""] * 5
     cid, _ = store.save(fields)
     store.attach(cid, "note.txt", b"Compare the illustrations.")
-    files = store.conn.execute("SELECT name,bytes,sha256 FROM evidence").fetchone()
+    files = store.evidence_index(cid)[0]
     import datetime
 
     bundle = store.package(cid, store.draft(cid, datetime.UTC))
@@ -216,4 +217,5 @@ with tempfile.TemporaryDirectory() as root:
         if i == 2:
             slide(*args).save(HERE / "evidence.png")
     movie("evidence.mp4", frames)
-    store.conn.close()
+    client.drop_database(scratch_db.name)
+    client.close()

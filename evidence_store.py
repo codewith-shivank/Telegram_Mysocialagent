@@ -1,17 +1,23 @@
-"""Local evidence records. User URLs are identifiers and are never fetched."""
+"""Local evidence records on MongoDB; files stay on the private filesystem.
+
+User URLs are identifiers and are never fetched. Evidence bytes remain under
+``root`` exactly as before; MongoDB stores only metadata and SHA-256 hashes.
+Every document is scoped by ``tenant`` (the workspace owner chat id, or
+``"owner"`` for the operator workspace).
+"""
 
 import hashlib
 import io
 import json
 import re
-import sqlite3
 import zipfile
 from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from uuid import uuid4
 
-from watches import migrate_workspace
+from pymongo import ReturnDocument
+from pymongo.errors import DuplicateKeyError
 
 FIELDS = (
     "Case title",
@@ -27,7 +33,6 @@ FIELDS = (
 )
 OPTIONAL = {5, 6, 7, 8, 9}
 LIMIT = 10 * 1024 * 1024
-APP_ID = 0x45564944
 
 
 def now():
@@ -93,14 +98,15 @@ def normalized(value):
 
 def identity(value):
     """Content identity ignores viewing offsets, never the stored source URL."""
-    u = urlsplit(normalized(value))
+    canonical = normalized(value)
+    u = urlsplit(canonical)
     if u.hostname == "youtube.com" and u.path == "/watch":
         params = parse_qsl(u.query, keep_blank_values=True)
         if sum(k == "v" for k, _ in params) == 1:
             return "youtube:" + next(v for k, v in params if k == "v")
     if u.hostname == "instagram.com" and re.fullmatch(r"/p/[\w-]+", u.path):
         return "instagram:" + u.path.split("/")[-1]
-    return normalized(value)
+    return canonical
 
 
 def validate(i, value):
@@ -113,52 +119,68 @@ def validate(i, value):
 
 
 class Store:
-    def __init__(self, db, root):
-        self.root = Path(root)
-        db = Path(db)
-        db.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(db)
-        c = self.conn
-        c.execute("PRAGMA foreign_keys=ON")
-        ident = c.execute("PRAGMA application_id").fetchone()[0]
-        version = c.execute("PRAGMA user_version").fetchone()[0]
-        if (
-            ident == 0
-            and version == 0
-            and not c.execute("SELECT 1 FROM sqlite_master").fetchone()
-        ):
-            c.executescript(f"""BEGIN;
-                CREATE TABLE cases(id TEXT PRIMARY KEY, original TEXT, copy TEXT, fields TEXT, created TEXT,
-                                   UNIQUE(original,copy));
-                CREATE TABLE evidence(id TEXT PRIMARY KEY, cid TEXT REFERENCES cases(id), name TEXT,
-                                      received TEXT, bytes INTEGER, sha256 TEXT, path TEXT);
-                CREATE INDEX evidence_case ON evidence(cid);
-                PRAGMA application_id={APP_ID}; PRAGMA user_version=1; COMMIT;""")
-        elif ident != APP_ID or version not in (1, 2, 3, 4):
-            c.close()
-            raise ValueError("Unrecognized database or schema version.")
-        version = c.execute("PRAGMA user_version").fetchone()[0]
-        if version == 1:
-            c.executescript("""BEGIN;
-                ALTER TABLE cases ADD COLUMN status TEXT NOT NULL DEFAULT 'Draft';
-                CREATE TABLE status_history(id INTEGER PRIMARY KEY, cid TEXT NOT NULL REFERENCES cases(id), status TEXT NOT NULL, changed TEXT NOT NULL);
-                CREATE TABLE monitors(username TEXT PRIMARY KEY, status TEXT NOT NULL, observed TEXT NOT NULL, note TEXT NOT NULL);
-                CREATE TABLE monitor_events(id INTEGER PRIMARY KEY, username TEXT NOT NULL, status TEXT NOT NULL, observed TEXT NOT NULL, note TEXT NOT NULL);
-                PRAGMA user_version=2; COMMIT;""")
-        if c.execute("PRAGMA user_version").fetchone()[0] == 2:
-            c.executescript("""BEGIN;
-                CREATE TABLE meta_drafts(id TEXT PRIMARY KEY, created TEXT NOT NULL, state TEXT NOT NULL);
-                CREATE TABLE meta_fields(id INTEGER PRIMARY KEY, cid TEXT NOT NULL REFERENCES meta_drafts(id), position INTEGER NOT NULL, label TEXT NOT NULL, required INTEGER NOT NULL, max_length INTEGER, answer TEXT, UNIQUE(cid,position));
-                CREATE TABLE meta_evidence(id TEXT PRIMARY KEY, cid TEXT NOT NULL REFERENCES meta_drafts(id), name TEXT NOT NULL, received TEXT NOT NULL, bytes INTEGER NOT NULL, sha256 TEXT NOT NULL, path TEXT NOT NULL);
-                PRAGMA user_version=3; COMMIT;""")
-        if c.execute("PRAGMA user_version").fetchone()[0] == 3:
-            c.executescript("""BEGIN;
-                CREATE TABLE instagram_snapshots(id INTEGER PRIMARY KEY, observed TEXT NOT NULL, account_id TEXT NOT NULL, username TEXT NOT NULL, followers INTEGER, following INTEGER, posts INTEGER, biography TEXT);
-                CREATE TABLE instagram_check_state(id INTEGER PRIMARY KEY CHECK(id=1), next_due TEXT, failures INTEGER NOT NULL DEFAULT 0, last_result TEXT, last_checked TEXT);
-                INSERT INTO instagram_check_state(id) VALUES(1);
-                PRAGMA user_version=4; COMMIT;""")
-        migrate_workspace(c)
+    """One tenant workspace: case/evidence metadata in MongoDB, files on disk."""
 
+    def __init__(self, db, tenant, root):
+        self.db = db
+        self.tenant = str(tenant)
+        self.root = Path(root)
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.cases_c = db["cases"]
+        self.evidence_c = db["evidence"]
+        self.history_c = db["status_history"]
+        self.monitors_c = db["monitors"]
+        self.monitor_events_c = db["monitor_events"]
+        self.meta_drafts_c = db["meta_drafts"]
+        self.meta_fields_c = db["meta_fields"]
+        self.meta_evidence_c = db["meta_evidence"]
+        self.snapshots_c = db["instagram_snapshots"]
+        self.ig_state_c = db["instagram_check_state"]
+        self.kv_c = db["panel_settings"]
+        self.counters_c = db["counters"]
+        self.cases_c.create_index(
+            [("tenant", 1), ("original", 1), ("copy", 1)], unique=True
+        )
+        self.cases_c.create_index([("tenant", 1), ("_seq", -1)])
+        self.evidence_c.create_index([("tenant", 1), ("cid", 1)])
+        self.history_c.create_index([("tenant", 1), ("cid", 1)])
+        self.monitors_c.create_index([("tenant", 1), ("username", 1)], unique=True)
+        self.monitor_events_c.create_index([("tenant", 1), ("_id", -1)])
+        self.meta_fields_c.create_index(
+            [("tenant", 1), ("cid", 1), ("position", 1)], unique=True
+        )
+        self.meta_evidence_c.create_index([("tenant", 1), ("cid", 1)])
+        self.snapshots_c.create_index([("tenant", 1), ("account_id", 1), ("_id", -1)])
+
+    def _next_seq(self, name):
+        doc = self.counters_c.find_one_and_update(
+            {"_id": f"{self.tenant}:{name}"},
+            {"$inc": {"seq": 1}},
+            upsert=True,
+            return_document=ReturnDocument.AFTER,
+        )
+        return doc["seq"]
+
+    def col(self, name):
+        """Raw collection handle for internal collaborators (meta workflow)."""
+        return self.db[name]
+
+    # -- panel settings (key/value, JSON values stored natively) --
+    def kv_get(self, key, default):
+        doc = self.kv_c.find_one({"_id": f"{self.tenant}:{key}"})
+        return doc["value"] if doc else default
+
+    def kv_set(self, key, value):
+        self.kv_c.update_one(
+            {"_id": f"{self.tenant}:{key}"},
+            {
+                "$set": {"tenant": self.tenant, "key": key, "value": value},
+                "$setOnInsert": {"_id": f"{self.tenant}:{key}"},
+            },
+            upsert=True,
+        )
+
+    # -- cases --
     def save(self, fields, cid=None):
         if len(fields) != len(FIELDS):
             raise ValueError("Incomplete form.")
@@ -166,31 +188,55 @@ class Store:
             validate(i, v)
         pair = normalized(fields[2]), normalized(fields[4])
         pair_identity = tuple(map(identity, pair))
-        with self.conn as c:
-            # Read legacy v1 URL keys too; no destructive migration is needed.
-            for old_id, original, copy in c.execute(
-                "SELECT id,original,copy FROM cases"
-            ):
-                if old_id != cid and (identity(original), identity(copy)) == pair_identity:
-                    return old_id, False
-            if cid:
-                self.fields(cid)
-            existing = c.execute(
-                "SELECT id FROM cases WHERE original=? AND copy=?", pair
-            ).fetchone()
-            if existing and existing[0] != cid:
-                return existing[0], False
-            if cid:
-                c.execute(
-                    "UPDATE cases SET original=?,copy=?,fields=? WHERE id=?",
-                    (*pair, json.dumps(fields), cid),
+        # Duplicate detection also reads legacy-shaped rows; a stored row
+        # whose URLs no longer pass current validation must never poison
+        # every later save: skip it for duplicate detection.
+        for doc in self.cases_c.find(
+            {"tenant": self.tenant}, {"_id": 1, "original": 1, "copy": 1}
+        ):
+            if doc["_id"] == cid:
+                continue
+            try:
+                old_identity = (identity(doc["original"]), identity(doc["copy"]))
+            except ValueError:
+                continue
+            if old_identity == pair_identity:
+                return doc["_id"], False
+        if cid:
+            self.fields(cid)
+        existing = self.cases_c.find_one(
+            {"tenant": self.tenant, "original": pair[0], "copy": pair[1]}, {"_id": 1}
+        )
+        if existing and existing["_id"] != cid:
+            return existing["_id"], False
+        if cid:
+            self.cases_c.update_one(
+                {"_id": cid, "tenant": self.tenant},
+                {"$set": {"original": pair[0], "copy": pair[1], "fields": list(fields)}},
+            )
+        else:
+            cid = uuid4().hex
+            try:
+                self.cases_c.insert_one(
+                    {
+                        "_id": cid,
+                        "tenant": self.tenant,
+                        "original": pair[0],
+                        "copy": pair[1],
+                        "fields": list(fields),
+                        "status": "Draft",
+                        "created": now(),
+                        "_seq": self._next_seq("cases"),
+                    }
                 )
-            else:
-                cid = uuid4().hex
-                c.execute(
-                    "INSERT INTO cases(id,original,copy,fields,created) VALUES(?,?,?,?,?)",
-                    (cid, *pair, json.dumps(fields), now()),
+            except DuplicateKeyError:
+                raced = self.cases_c.find_one(
+                    {"tenant": self.tenant, "original": pair[0], "copy": pair[1]},
+                    {"_id": 1},
                 )
+                if raced:
+                    return raced["_id"], False
+                raise
         return cid, True
 
     def set_status(self, cid, status):
@@ -203,13 +249,42 @@ class Store:
         ):
             raise ValueError("Invalid status")
         self.fields(cid)
-        with self.conn as c:
-            c.execute("UPDATE cases SET status=? WHERE id=?", (status, cid))
-            c.execute(
-                "INSERT INTO status_history(cid,status,changed) VALUES(?,?,?)",
-                (cid, status, now()),
-            )
+        self.cases_c.update_one(
+            {"_id": cid, "tenant": self.tenant}, {"$set": {"status": status}}
+        )
+        self.history_c.insert_one(
+            {"tenant": self.tenant, "cid": cid, "status": status, "changed": now()}
+        )
 
+    def fields(self, cid):
+        doc = self.cases_c.find_one(
+            {"_id": cid, "tenant": self.tenant}, {"fields": 1}
+        )
+        if not doc:
+            raise ValueError("Case unavailable.")
+        return list(doc["fields"])
+
+    def search(self, term):
+        term = term.strip().casefold()
+        if not term or len(term) > 200:
+            raise ValueError("Enter a search term up to 200 characters.")
+        results = []
+        for doc in self.cases_c.find({"tenant": self.tenant}).sort("_seq", -1):
+            fields = list(doc["fields"])
+            if term in " ".join([doc["_id"], *fields]).casefold():
+                results.append((doc["_id"], fields[0]))
+                if len(results) == 20:
+                    break
+        return results
+
+    def delete_record(self, cid):
+        self.fields(cid)
+        # Keep evidence bytes on disk; never silently erase original files.
+        self.history_c.delete_many({"tenant": self.tenant, "cid": cid})
+        self.evidence_c.delete_many({"tenant": self.tenant, "cid": cid})
+        self.cases_c.delete_one({"_id": cid, "tenant": self.tenant})
+
+    # -- manual monitors --
     def observe(self, username, status, note=""):
         username = username.strip().lstrip("@").lower()
         if (
@@ -219,72 +294,126 @@ class Store:
         ):
             raise ValueError("Invalid observation")
         stamp = now()
-        with self.conn as c:
-            c.execute(
-                "INSERT INTO monitors VALUES(?,?,?,?) ON CONFLICT(username) DO UPDATE SET status=excluded.status,observed=excluded.observed,note=excluded.note",
-                (username, status, stamp, note),
-            )
-            c.execute(
-                "INSERT INTO monitor_events(username,status,observed,note) VALUES(?,?,?,?)",
-                (username, status, stamp, note),
-            )
-
-    def dashboard(self):
-        cases = self.conn.execute(
-            "SELECT status,count(*) FROM cases GROUP BY status ORDER BY status"
-        ).fetchall()
-        attachments = self.conn.execute("SELECT count(*) FROM evidence").fetchone()[0]
-        monitors = self.conn.execute(
-            "SELECT username,status,observed FROM monitors ORDER BY username"
-        ).fetchall()
-        return cases, attachments, monitors
+        self.monitors_c.update_one(
+            {"tenant": self.tenant, "username": username},
+            {
+                "$set": {"status": status, "observed": stamp, "note": note},
+                "$setOnInsert": {"tenant": self.tenant, "username": username},
+            },
+            upsert=True,
+        )
+        self.monitor_events_c.insert_one(
+            {
+                "tenant": self.tenant,
+                "username": username,
+                "status": status,
+                "observed": stamp,
+                "note": note,
+            }
+        )
 
     def remove_monitor(self, username):
         username = username.strip().lstrip("@").lower()
         if not re.fullmatch(r"[a-z0-9._]{1,30}", username):
             raise ValueError("Invalid username")
-        with self.conn as c:
-            return bool(
-                c.execute("DELETE FROM monitors WHERE username=?", (username,)).rowcount
+        result = self.monitors_c.delete_one(
+            {"tenant": self.tenant, "username": username}
+        )
+        return bool(result.deleted_count)
+
+    def monitor_exists(self, username):
+        return bool(
+            self.monitors_c.find_one(
+                {"tenant": self.tenant, "username": username}, {"_id": 1}
             )
+        )
 
-    def fields(self, cid):
-        row = self.conn.execute(
-            "SELECT fields FROM cases WHERE id=?", (cid,)
-        ).fetchone()
-        if not row:
-            raise ValueError("Case unavailable.")
-        return json.loads(row[0])
+    def list_monitors(self, offset=0, limit=21):
+        rows = (
+            self.monitors_c.find({"tenant": self.tenant})
+            .sort("username", 1)
+            .skip(offset)
+            .limit(limit)
+        )
+        return [(d["username"], d["status"], d["observed"]) for d in rows]
 
-    def search(self, term):
-        term = term.strip().casefold()
-        if not term or len(term) > 200:
-            raise ValueError("Enter a search term up to 200 characters.")
-        results = []
-        for cid, raw in self.conn.execute("SELECT id,fields FROM cases ORDER BY rowid DESC"):
-            fields = json.loads(raw)
-            if term in " ".join([cid, *fields]).casefold():
-                results.append((cid, fields[0]))
-                if len(results) == 20:
-                    break
-        return results
+    def list_monitor_events(self, offset=0, limit=21):
+        rows = (
+            self.monitor_events_c.find({"tenant": self.tenant})
+            .sort("_id", -1)
+            .skip(offset)
+            .limit(limit)
+        )
+        return [(d["username"], d["status"], d["observed"]) for d in rows]
 
-    def delete_record(self, cid):
+    def monitor_counts(self):
+        counts = {}
+        for doc in self.monitors_c.find({"tenant": self.tenant}, {"status": 1}):
+            counts[doc["status"]] = counts.get(doc["status"], 0) + 1
+        return counts
+
+    def earliest_activity(self):
+        """Oldest ISO timestamp across cases, monitor events, meta drafts."""
+        candidates = []
+        for coll, field in (
+            (self.cases_c, "created"),
+            (self.monitor_events_c, "observed"),
+            (self.meta_drafts_c, "created"),
+        ):
+            doc = coll.find_one(
+                {"tenant": self.tenant, field: {"$exists": True, "$ne": None}},
+                {field: 1},
+                sort=[(field, 1)],
+            )
+            if doc:
+                candidates.append(doc[field])
+        return min(candidates) if candidates else None
+
+    def counts(self):
+        """(monitors, cases, evidence attachments) for quota checks."""
+        return (
+            self.monitors_c.count_documents({"tenant": self.tenant}),
+            self.cases_c.count_documents({"tenant": self.tenant}),
+            self.evidence_c.count_documents({"tenant": self.tenant}),
+        )
+
+    def dashboard(self):
+        by_status = {}
+        for doc in self.cases_c.find({"tenant": self.tenant}, {"status": 1}):
+            by_status[doc.get("status")] = by_status.get(doc.get("status"), 0) + 1
+        cases = [(status, by_status[status]) for status in sorted(by_status)]
+        attachments = self.evidence_c.count_documents({"tenant": self.tenant})
+        monitors = self.list_monitors(limit=10**9)
+        return cases, attachments, monitors
+
+    # -- case listing / exports --
+    def list_case_ids(self, offset=0, limit=9):
+        rows = (
+            self.cases_c.find({"tenant": self.tenant}, {"_id": 1})
+            .sort("_seq", -1)
+            .skip(offset)
+            .limit(limit)
+        )
+        return [d["_id"] for d in rows]
+
+    def evidence_index(self, cid):
+        """(name, received, bytes, sha256) per attachment, oldest first."""
         self.fields(cid)
-        # Keep evidence bytes on disk; never silently erase original files.
-        with self.conn as c:
-            c.execute("DELETE FROM status_history WHERE cid=?", (cid,))
-            c.execute("DELETE FROM evidence WHERE cid=?", (cid,))
-            c.execute("DELETE FROM cases WHERE id=?", (cid,))
+        return [row[:4] for row in self._evidence_rows(cid)]
+
+    # -- evidence files --
+    def _evidence_rows(self, cid, collection=None):
+        coll = collection if collection is not None else self.evidence_c
+        rows = coll.find({"tenant": self.tenant, "cid": cid}).sort("_id", 1)
+        return [
+            (d["name"], d["received"], d["bytes"], d["sha256"], d["path"]) for d in rows
+        ]
 
     def package(self, cid, draft):
         self.fields(cid)
         if not re.fullmatch(r"[0-9a-f]{32}", cid):
             raise ValueError("Invalid case identifier")
-        rows = self.conn.execute(
-            "SELECT name,received,bytes,sha256,path FROM evidence WHERE cid=? ORDER BY rowid",
-            (cid,),
-        ).fetchall()
+        rows = self._evidence_rows(cid)
         if sum(row[2] for row in rows) > 40 * 1024 * 1024:
             raise ValueError("Package exceeds 40 MiB")
         manifest = []
@@ -327,9 +456,9 @@ class Store:
 
     def attach(self, cid, name, data, *, meta=False):
         if meta:
-            if not self.conn.execute(
-                "SELECT 1 FROM meta_drafts WHERE id=?", (cid,)
-            ).fetchone():
+            if not self.meta_drafts_c.find_one(
+                {"_id": cid, "tenant": self.tenant}, {"_id": 1}
+            ):
                 raise ValueError("Meta draft unavailable.")
         else:
             self.fields(cid)
@@ -359,8 +488,8 @@ class Store:
             raise ValueError("Use JPG, PNG, PDF, MP4 or UTF-8 TXT, up to 10 MiB.")
         eid = uuid4().hex
         dest = self.root / cid / (eid + ext)
-        if not re.fullmatch(r'[0-9a-f]{32}', cid) or dest.parent.resolve().parent != self.root.resolve():
-            raise ValueError('Invalid evidence folder')
+        if not re.fullmatch(r"[0-9a-f]{32}", cid) or dest.parent.resolve().parent != self.root.resolve():
+            raise ValueError("Invalid evidence folder")
         dest.parent.mkdir(parents=True, exist_ok=True)
         with dest.open("xb") as f:
             try:
@@ -371,32 +500,27 @@ class Store:
                 dest.unlink()
                 raise
         try:
-            with self.conn as c:
-                c.execute(
-                    "INSERT INTO "
-                    + ("meta_evidence" if meta else "evidence")
-                    + " VALUES(?,?,?,?,?,?,?)",
-                    (
-                        eid,
-                        cid,
-                        name,
-                        now(),
-                        len(data),
-                        hashlib.sha256(data).hexdigest(),
-                        dest.name,
-                    ),
-                )
+            coll = self.meta_evidence_c if meta else self.evidence_c
+            coll.insert_one(
+                {
+                    "_id": eid,
+                    "tenant": self.tenant,
+                    "cid": cid,
+                    "name": name,
+                    "received": now(),
+                    "bytes": len(data),
+                    "sha256": hashlib.sha256(data).hexdigest(),
+                    "path": dest.name,
+                }
+            )
         except Exception:
             dest.unlink()
             raise
 
     def draft(self, cid, zone):
         fields = self.fields(cid)
-        rows = self.conn.execute(
-            "SELECT name,received,bytes,sha256 FROM evidence WHERE cid=? ORDER BY rowid",
-            (cid,),
-        )
-        inventory = [f"{n} | {d} | {b} bytes | SHA-256 {h}" for n, d, b, h in rows]
+        rows = self._evidence_rows(cid)
+        inventory = [f"{n} | {d} | {b} bytes | SHA-256 {h}" for n, d, b, h, _ in rows]
         missing = [label for label, value in zip(FIELDS, fields) if not value]
         return "\n".join(
             [
@@ -417,4 +541,82 @@ class Store:
                 "[ ] Verify ownership and permissions.",
                 "[ ] Compare the sources and check evidence hashes.",
             ]
+        )
+
+    # -- Instagram linked-account state (owner workspace) --
+    def ig_state(self):
+        doc = self.ig_state_c.find_one({"_id": self.tenant})
+        if not doc:
+            return (None, 0, None, None)
+        return (
+            doc.get("next_due"),
+            doc.get("failures", 0),
+            doc.get("last_result"),
+            doc.get("last_checked"),
+        )
+
+    def ig_set_state(self, **fields):
+        self.ig_state_c.update_one(
+            {"_id": self.tenant},
+            {"$set": fields, "$setOnInsert": {"_id": self.tenant, "tenant": self.tenant}},
+            upsert=True,
+        )
+
+    def ig_latest_snapshot(self, account_id=None):
+        query = {"tenant": self.tenant}
+        if account_id:
+            query["account_id"] = account_id
+        doc = self.snapshots_c.find_one(query, sort=[("_id", -1)])
+        if not doc:
+            return None
+        return (
+            doc["username"],
+            doc.get("followers"),
+            doc.get("following"),
+            doc.get("posts"),
+            doc.get("biography"),
+        )
+
+    def ig_summary(self):
+        doc = self.snapshots_c.find_one({"tenant": self.tenant}, sort=[("_id", -1)])
+        if not doc:
+            return None
+        return (
+            doc["observed"],
+            doc["username"],
+            doc.get("followers"),
+            doc.get("following"),
+            doc.get("posts"),
+        )
+
+    def ig_snapshots(self, limit=15):
+        """(observed, username, followers, following, posts), newest first."""
+        rows = (
+            self.snapshots_c.find({"tenant": self.tenant})
+            .sort("_id", -1)
+            .limit(limit)
+        )
+        return [
+            (
+                d["observed"],
+                d["username"],
+                d.get("followers"),
+                d.get("following"),
+                d.get("posts"),
+            )
+            for d in rows
+        ]
+
+    def ig_add_snapshot(self, observed, account_id, username, followers, following, posts, biography):
+        self.snapshots_c.insert_one(
+            {
+                "tenant": self.tenant,
+                "observed": observed,
+                "account_id": account_id,
+                "username": username,
+                "followers": followers,
+                "following": following,
+                "posts": posts,
+                "biography": biography,
+            }
         )

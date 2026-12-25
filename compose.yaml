@@ -13,8 +13,21 @@ x-service: &service
   security_opt:
     - no-new-privileges:true
 services:
+  mongo:
+    image: mongo:7
+    restart: unless-stopped
+    volumes:
+      - mongo-data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.runCommand({ping: 1}).ok"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
   bot:
     <<: *service
+    depends_on:
+      mongo:
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "python", "health.py"]
       interval: 60s
@@ -22,12 +35,18 @@ services:
       retries: 3
   portal:
     <<: *service
+    depends_on:
+      mongo:
+        condition: service_healthy
     command: ["python","-m","uvicorn","portal:create_app","--factory","--host","0.0.0.0","--port","8000","--no-access-log","--no-proxy-headers"]
     ports:
       - "127.0.0.1:8000:8000"
+    # Start the portal as soon as the bot container starts; the bot's
+    # scheduler heartbeat (service_healthy) can lag a long first scan and
+    # must not gate portal startup. /health still reports readiness.
     depends_on:
       bot:
-        condition: service_healthy
+        condition: service_started
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4)"]
       interval: 60s
@@ -35,4 +54,5 @@ services:
       retries: 3
 volumes:
   store:
+  mongo-data:
 

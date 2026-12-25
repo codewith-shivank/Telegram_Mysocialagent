@@ -4,6 +4,7 @@ import os
 import re
 import secrets
 import shutil
+from pathlib import Path
 
 from commands import COMMAND_MAP
 from i18n import t
@@ -54,8 +55,19 @@ No automatic renewal. Access expires at the end of the purchased term. Contact /
 
 
 def simulation_enabled():
-    """Guided sandbox verification and demo data are never available in live mode."""
-    return os.getenv("PAYMENTS_MODE") == "test" or enabled("SIMULATOR_ENABLED")
+    """Guided sandbox verification and demo data are never available in live mode.
+
+    Both conditions are required: ``PAYMENTS_MODE=test`` (which startup already
+    restricts to an isolated ``sandbox`` store and a dedicated test bot) *and*
+    the explicit ``SIMULATOR_ENABLED`` opt-in. ``SIMULATOR_ENABLED`` alone --
+    e.g. flipped on in a live deployment -- must never enable the guided
+    WhatsApp verification code or tenant-demo provisioning.
+    """
+    return (
+        os.getenv("PAYMENTS_MODE") == "test"
+        and enabled("SIMULATOR_ENABLED")
+        and not enabled("PUBLIC_LAUNCH_APPROVED")
+    )
 
 
 def wa_ready(uid):
@@ -78,12 +90,17 @@ def _mask_number(num):
 
 
 class MemberPanels:
-    def __init__(self, ledger, owner, users):
+    def __init__(self, ledger, owner, users, folder=None):
         self.l = ledger
         self.owner = owner
         self.users = users
         self.billing = None
-        self.tenants = TenantManager(ledger, ledger.folder)
+        base = (
+            Path(folder)
+            if folder
+            else Path(os.getenv("EVIDENCE_DIRECTORY", "private-data/evidence")).resolve().parent
+        )
+        self.tenants = TenantManager(ledger, base)
 
     async def handle(self, ui, action, text, ctx, show):
         l = self.l
@@ -107,7 +124,7 @@ class MemberPanels:
             return True
         if action == "mystatus":
             targets, cases, size = l.usage(ui)
-            wcounts = watch_counts(ui.store.conn)
+            wcounts = watch_counts(ui.store.db, ui.store.tenant)
             active = l.active(uid)
             aq = l.auto_quota(uid)
             t_days, t_watches, _ = trial_config()
@@ -133,16 +150,16 @@ class MemberPanels:
             )
             if t_days > 0:
                 lines.append(f"\nSandbox trial policy: {t_days} days · {t_watches} eligible IG/TikTok/FB watches (one-time).")
-            buttons = [("💎 Plans & Renewal", "plans"), ("🎯 My Targets", "monitor")]
+            buttons = [("Plans & Renewal", "plans"), ("My Targets", "monitor")]
             if self.billing and self.billing.stars:
-                buttons.append(("⭐ Buy with Stars", "offers"))
+                buttons.append(("Buy with Stars", "offers"))
             if self.billing and self.billing.razor:
-                buttons.append(("🔑 Web login code", "webcode"))
+                buttons.append(("Web login code", "webcode"))
             await show("\n".join(lines), buttons + BACK, widths=(2, 2))
             return True
         if action == "plans":
             targets, cases, size = l.usage(ui)
-            wcounts = watch_counts(ui.store.conn)
+            wcounts = watch_counts(ui.store.db, ui.store.tenant)
             aq = l.auto_quota(uid)
             t_days, t_watches, _ = trial_config()
             lines = [t(lang, "plans_title"), ""]
@@ -153,14 +170,11 @@ class MemberPanels:
                 lines.append(
                     f"<b>{aq['tier']}</b> · {wcounts['total']}/{auto_cap} watches · {targets}/{plan['targets']} manual · {cases}/{plan['cases']} cases · {size / 1048576:.1f}/{plan['mib']} MiB"
                 )
-            for g in l.sql(
-                "SELECT * FROM grants WHERE uid=? AND void=0 AND stop>? ORDER BY start LIMIT 4",
-                (uid, now()),
-            ):
+            for g in l.list_grants(uid, only_active=True):
                 lines.append(f"{g['tier']} · {date(g['start'])} → {date(g['stop'])}")
             for tier in TIERS:
                 p = l.plan(tier)
-                tq = l.sql("SELECT * FROM auto_quotas WHERE tier=?", (tier,)).fetchone()
+                tq = l.auto_quota_row(tier)
                 auto_txt = (
                     "unlimited watches"
                     if (tq and tq["unlimited"])
@@ -277,21 +291,19 @@ class MemberPanels:
             if mode == "ticket":
                 if not 1 <= len(text) <= 800:
                     raise Denied("Send 1–800 characters.")
-                ticket = l.sql(
-                    "INSERT INTO tickets(uid,body,created) VALUES(?,?,?)", (uid, text, now())
-                ).lastrowid
+                ticket = l.add_ticket(uid, text)
                 notice = f"Request #{ticket} saved. Replies will arrive here."
             elif mode == "interval":
                 if not plan["minutes"] or not plan["minutes"] <= int(text) <= 1440:
                     raise Denied("Outside your plan's interval range.")
-                l.sql("UPDATE members SET minutes=? WHERE uid=?", (int(text), uid))
+                l.update_member(uid, minutes=int(text))
                 notice = "Interval saved. Applies after the next scheduled check."
             elif mode == "discordset":
                 if text.strip().upper() == "CLEAR":
-                    l.sql("UPDATE members SET discord_target='', discord_enabled=0 WHERE uid=?", (uid,))
+                    l.update_member(uid, discord_target="", discord_enabled=0)
                     notice = "Discord destination cleared and disabled."
                 elif re.fullmatch(r"https://(discord\.com|discordapp\.com)/api/webhooks/\d+/[\w-]+", text.strip()):
-                    l.sql("UPDATE members SET discord_target=?, discord_enabled=1 WHERE uid=?", (text.strip(), uid))
+                    l.update_member(uid, discord_target=text.strip(), discord_enabled=1)
                     notice = "Discord destination saved and enabled."
                 else:
                     raise Denied("Send a valid Discord webhook URL or CLEAR.")
@@ -300,9 +312,8 @@ class MemberPanels:
                 if not re.fullmatch(r"[1-9]\d{7,14}", digits):
                     raise Denied("Send 8–15 international digits without +.")
                 code = str(secrets.randbelow(900000) + 100000)
-                l.sql(
-                    "UPDATE members SET wa_number=?, wa_pending_code=?, wa_verified=0, wa=0 WHERE uid=?",
-                    (digits, code, uid),
+                l.update_member(
+                    uid, wa_number=digits, wa_pending_code=code, wa_verified=0, wa=0
                 )
                 state.clear()
                 state["mode"] = "wa:verify"
@@ -317,10 +328,7 @@ class MemberPanels:
                 expected = user["wa_pending_code"]
                 if not expected or text.strip() != expected:
                     raise Denied("Verification code mismatch. Try /waconnect again.")
-                l.sql(
-                    "UPDATE members SET wa_verified=1, wa=1, wa_pending_code='' WHERE uid=?",
-                    (uid,),
-                )
+                l.update_member(uid, wa_verified=1, wa=1, wa_pending_code="")
                 state.clear()
                 await show(
                     "✓ WhatsApp verified and opted in. Check /wastatus for template and plan readiness.",
@@ -331,9 +339,15 @@ class MemberPanels:
                 if not 2 <= len(text.strip()) <= 400:
                     raise Denied("Send 2–400 characters.")
                 kind = "custombot" if mode.startswith("custombot") else "enterprise"
-                l.sql(
-                    "INSERT INTO enterprise_requests(uid, kind, brand_name, note, status, created_at) VALUES(?,?,?,?, 'pending', ?)",
-                    (uid, kind, text.strip()[:48], text.strip(), now()),
+                l.enterprise_c.insert_one(
+                    {
+                        "uid": int(uid),
+                        "kind": kind,
+                        "brand_name": text.strip()[:48],
+                        "note": text.strip(),
+                        "status": "pending",
+                        "created_at": now(),
+                    }
                 )
                 notice = f"{kind.title()} contact request saved. The operator will follow up via support."
             else:
@@ -370,7 +384,7 @@ class MemberPanels:
                     "togglewa": "wa",
                     "togglenews": "news",
                 }[action]
-                l.sql(f"UPDATE members SET {field}=1-{field} WHERE uid=?", (uid,))
+                l.toggle_member_field(uid, field)
                 user = l.member(uid)
                 if ui.allow_meta and field in ("mute", "alerts_master"):
                     ui.panels.put("notifications", bool(user["alerts_master"] and not user["mute"]))
@@ -408,7 +422,7 @@ class MemberPanels:
             return True
         if action in ("waconnect", "wa:disconnect"):
             if action == "wa:disconnect":
-                l.sql("UPDATE members SET wa=0, wa_verified=0, wa_number='', wa_pending_code='' WHERE uid=?", (uid,))
+                l.update_member(uid, wa=0, wa_verified=0, wa_number="", wa_pending_code="")
                 user = l.member(uid)
             wa_dest = _wa_dest(uid, user)
             eligible = bool(ui.allow_meta or plan["whatsapp"])
@@ -441,10 +455,19 @@ class MemberPanels:
                 gaps.append("Connect & verify destination via /waconnect")
             elif not user["wa"]:
                 gaps.append("Opt in via /waconnect or /notifications")
-            last_del = l.sql(
-                "SELECT status, attempts, error_code, updated_at FROM delivery_log WHERE uid=? AND channel='wa' ORDER BY id DESC LIMIT 1",
-                (uid,),
-            ).fetchone()
+            _last_doc = l.delivery_c.find_one(
+                {"uid": int(uid), "channel": "wa"}, sort=[("_id", -1)]
+            )
+            last_del = (
+                {
+                    "status": _last_doc["status"],
+                    "attempts": _last_doc["attempts"],
+                    "error_code": _last_doc["error_code"],
+                    "updated_at": _last_doc["updated_at"],
+                }
+                if _last_doc
+                else None
+            )
             del_txt = (
                 f"{last_del['status']} (attempts {last_del['attempts']}, {date(last_del['updated_at'])}"
                 + (f", {last_del['error_code']}" if last_del["error_code"] else "")
@@ -466,7 +489,7 @@ class MemberPanels:
             return True
         if action in ("wpresence", "wpresence:toggle", "wpresence:sim:leave", "wpresence:sim:return"):
             if action == "wpresence:toggle":
-                l.sql("UPDATE members SET wa_presence_optin=1-wa_presence_optin WHERE uid=?", (uid,))
+                l.toggle_member_field(uid, "wa_presence_optin")
                 user = l.member(uid)
             sim_ok = simulation_enabled()
             provider_ok = bool(os.getenv("WHATSAPP_PRESENCE_PROVIDER"))
@@ -513,7 +536,7 @@ class MemberPanels:
             elif action == "tenant:sales":
                 if not sim_ok:
                     raise Denied("Tenant sales reporting is unavailable outside test/simulator mode.")
-                title = "📊 Tenant Sales Report (Sandbox)"
+                title = "Tenant Sales Report (Sandbox)"
                 reports = self.tenants.sales_report(None if ui.allow_meta else uid)
                 desc = "\n".join(
                     f"• {r['brand_name']} ({r['tenant_id']}): {'Enabled' if r['enabled'] else 'Disabled'} · {r['sales_count']} sales · ${r['sales_amount']/100:.2f}"
@@ -548,27 +571,17 @@ class MemberPanels:
 
     async def admin(self, action, text, state, show, ctx):
         l = self.l
-        sql = l.sql
         announcement = state.get("announcement")
         state.clear()
         if action == "admin":
-            members, active, requests, checks = sql(
-                "SELECT count(*),sum(seen>?),sum(requests),sum(checks) FROM members", (now() - DAY,)
-            ).fetchone()
-            counts = dict(
-                sql(
-                    """SELECT coalesce((SELECT tier FROM grants WHERE grants.uid=members.uid
-                AND void=0 AND start<=? AND stop>? ORDER BY tier='Premium' DESC, tier='Pro' DESC, stop DESC LIMIT 1),'Basic'),count(*) FROM members GROUP BY 1""",
-                    (now(), now()),
-                )
-            )
-            pending = sql("SELECT count(*) FROM queue WHERE done=0").fetchone()[0]
-            review = sql("SELECT count(*) FROM queue WHERE done=-1").fetchone()[0]
-            health = "\n".join(f"{k} · {date(v)}" for k, v in sql("SELECT * FROM health"))
+            members, active, requests, checks = l.admin_stats()
+            counts = l.tier_counts()
+            pending, review = l.queue_counts()
+            health = "\n".join(f"{k} · {date(v)}" for k, v in l.health_rows())
             await show(
                 f"MySocialAgent · Operations\n\n{members} registered · {active} active in 24h\n"
                 + " · ".join(f"{t} {counts.get(t, 0)}" for t in TIERS)
-                + f"\n{requests} updates · {checks} checks\n{pending} queued · {review} awaiting review · {shutil.disk_usage(l.folder).free // 1048576} MiB free\n{health}",
+                + f"\n{requests} updates · {checks} checks\n{pending} queued · {review} awaiting review · {shutil.disk_usage('.').free // 1048576} MiB free\n{health}",
                 [
                     (s, "ops:" + s.lower())
                     for s in (
@@ -603,48 +616,45 @@ class MemberPanels:
             l.configure(parts[2], list(map(int, text.split())))
             await show("Plan saved.", ADMIN)
         elif key == "queue":
-            rows = sql(
-                "SELECT id,uid,kind,attempts,due,body FROM queue WHERE done=-1 ORDER BY id LIMIT 8"
-            ).fetchall()
+            rows = l.review_queue()
             lines = ["Delivery review · needs operator decision"]
             buttons = []
             for row in rows:
                 lines.append(
-                    f"#{row[0]} · uid {row[1]} · {row[2]} · {row[3]} attempts · {date(row[4])}\n{row[5][:120]}"
+                    f"#{row['id']} · uid {row['uid']} · {row['kind']} · {row['attempts']} attempts · {date(row['due'])}\n{row['body'][:120]}"
                 )
-                buttons.append((f"Retry #{row[0]}", f"ops:qretry:{row[0]}"))
-                buttons.append((f"Drop #{row[0]}", f"ops:qdrop:{row[0]}"))
+                buttons.append((f"Retry #{row['id']}", f"ops:qretry:{row['id']}"))
+                buttons.append((f"Drop #{row['id']}", f"ops:qdrop:{row['id']}"))
             if not rows:
                 lines.append("No deliveries awaiting review.")
             await show("\n".join(lines), buttons + ADMIN, widths=(2,) * (len(buttons) // 2))
         elif key in ("qretry", "qdrop"):
             qid = int(parts[2])
-            update = (
-                "UPDATE queue SET done=0,attempts=0,due=? WHERE id=? AND done=-1"
-                if key == "qretry"
-                else "UPDATE queue SET done=2 WHERE id=? AND done=-1"
-            )
-            params = (now(), qid) if key == "qretry" else (qid,)
-            if not sql(update, params).rowcount:
+            if not l.resolve_queue_review(qid, key == "qretry"):
                 raise Denied("Review item already handled.")
             l.event("queue_" + key, qid)
             await show("Queue item " + ("queued for retry." if key == "qretry" else "closed."), ADMIN)
         elif key in ("users", "support", "coupons", "referrals", "events", "payments"):
             page = int(parts[2]) if len(parts) > 2 else 0
             buttons = []
-            queries = {
-                "users": "SELECT uid,blocked,seen FROM members ORDER BY seen DESC",
-                "support": "SELECT id,uid,body FROM tickets WHERE answer IS NULL ORDER BY id",
-                "coupons": "SELECT code,tier,remaining,expires FROM coupons ORDER BY rowid DESC",
-                "referrals": "SELECT source,ref,count(*) FROM members GROUP BY source,ref ORDER BY 3 DESC",
-                "events": "SELECT category,uid,datetime(at,'unixepoch') FROM events ORDER BY rowid DESC",
-            }
             heading = key.title()
+            offset = page * 8
             if key == "payments":
-                heading, query = self.billing.report()
+                heading, payment_rows = self.billing.report()
+                rows = [
+                    (r["ref"], r["uid"], r["tier"], r["status"], r["amount"], r["currency"])
+                    for r in payment_rows[offset : offset + 9]
+                ]
+            elif key == "users":
+                rows = l.admin_users(offset)
+            elif key == "support":
+                rows = l.unanswered_tickets(offset)
+            elif key == "coupons":
+                rows = l.recent_coupons(offset)
+            elif key == "referrals":
+                rows = l.referral_sources(offset)
             else:
-                query = queries[key]
-            rows = sql(query + " LIMIT 9 OFFSET ?", (page * 8,)).fetchall()
+                rows = l.recent_events(offset)
             lines = [heading]
             for row in rows[:8]:
                 if key == "users":
@@ -719,15 +729,11 @@ class MemberPanels:
                 "targets": "Send a handle to remove. History remains.",
             }[key]
             if key == "reply":
-                prompt += (
-                    "\n\n" + sql("SELECT body FROM tickets WHERE id=?", (parts[2],)).fetchone()[0]
-                )
+                prompt += "\n\n" + l.ticket_body(int(parts[2]))
             if key == "targets":
                 prompt += "\n" + ", ".join(
-                    "@" + r[0]
-                    for r in self.users(int(parts[2])).store.conn.execute(
-                        "SELECT username FROM monitors LIMIT 100"
-                    )
+                    "@" + name
+                    for name, _, _ in self.users(int(parts[2])).store.list_monitors(limit=100)
                 )
             state["mode"] = "ops:apply:" + action[4:]
             await show(prompt, ADMIN)
@@ -739,9 +745,9 @@ class MemberPanels:
             if op in ("block", "revoke") and text != "CONFIRM":
                 raise Denied("No change.")
             if op == "block":
-                sql("UPDATE members SET blocked=1-blocked WHERE uid=?", (uid,))
+                l.toggle_member_field(uid, "blocked")
             elif op == "revoke":
-                sql("UPDATE grants SET void=1 WHERE uid=?", (uid,))
+                l.revoke_grants(uid)
             elif op == "grant":
                 tier, days = text.split()
                 with l.atomic():
@@ -751,7 +757,7 @@ class MemberPanels:
                     raise Denied("Target not found.")
             elif op == "coupon":
                 if text.startswith("STOP "):
-                    sql("UPDATE coupons SET remaining=0 WHERE code=?", (text[5:].upper(),))
+                    l.disable_coupon(text[5:])
                 else:
                     code, tier, days, uses, valid = text.split()
                     l.coupon(code.upper(), tier, int(days), int(uses), int(valid))
@@ -765,14 +771,10 @@ class MemberPanels:
                         [("Confirm broadcast", "ops:send")] + ADMIN,
                     )
                     return
-                with l.atomic():
-                    row = sql(
-                        "UPDATE tickets SET answer=? WHERE id=? AND answer IS NULL RETURNING uid",
-                        (text, uid),
-                    ).fetchone()
-                    if not row:
-                        raise Denied("Already handled.")
-                    l.enqueue(row[0], f"Support #{uid}\n{text}", "support")
+                recipient = l.answer_ticket_once(uid, text)
+                if not recipient:
+                    raise Denied("Already handled.")
+                l.enqueue(recipient, f"Support #{uid}\n{text}", "support")
             elif op == "refund":
                 await self.billing.review(text, show)
                 return
@@ -781,9 +783,8 @@ class MemberPanels:
         elif key == "send":
             if not announcement:
                 raise Denied("Preview the announcement first.")
-            with l.atomic():
-                for row in sql("SELECT uid FROM members WHERE news=1 AND blocked=0"):
-                    l.enqueue(row[0], announcement, "news")
+            for recipient in l.broadcast_recipients():
+                l.enqueue(recipient, announcement, "news")
             await show("Broadcast queued.", ADMIN)
         elif key == "return":
             status = await self.billing.refund(parts[2], ctx.bot)

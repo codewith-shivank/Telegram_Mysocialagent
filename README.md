@@ -7,6 +7,7 @@ MySocialAgent is a private Telegram bot for manual social account watchlists, ev
 ## Contents
 
 - [Reference bot comparison and missing features](docs/reference/README.md)
+- [Design system](docs/DESIGN.md)
 - [Features](#features)
 - [Plans and limits](#plans-and-limits)
 - [Bot commands and menus](#bot-commands-and-menus)
@@ -157,7 +158,7 @@ Optional inbound Instagram message handling is disabled by default and requires 
 
 Optional WhatsApp template alerts require a Meta-approved template, WhatsApp access token and phone-number ID, destination in international digits without `+`, configured language, an eligible plan, and explicit member opt-in. The sender reports API acceptance; delivery and read status need independent confirmation. Verify consent and opt-out handling before launch. Provider messaging charges may apply.
 
-**Owner limitation** — [the member scanner](workers.py) skips the owner's scheduled watch workspace; the [owner monitor](instagram_monitor.py) checks the owner's linked professional account and routes changes through `enqueue_owner_instagram_alert()` in `workers.py`. That path queues Telegram alerts by default and also queues Discord or WhatsApp only if the owner explicitly enabled those channels with a verified destination. A `WHATSAPP_TO_<owner>` mapping alone cannot enable delivery without opt-in and verification. Eligible members can opt in under `/notifications` after setup. This integration sends profile changes and does not monitor whether phone numbers are registered on WhatsApp.
+**Owner limitation** — [the member scanner](workers.py) scans the owner's scheduled watch workspace alongside member workspaces; separately, the [owner monitor](instagram_monitor.py) checks the owner's linked professional account and routes changes through `enqueue_owner_instagram_alert()` in `workers.py`. That path queues Telegram alerts by default and also queues Discord or WhatsApp only if the owner explicitly enabled those channels with a verified destination. A `WHATSAPP_TO_<owner>` mapping alone cannot enable delivery without opt-in and verification. Eligible members can opt in under `/notifications` after setup. This integration sends profile changes and does not monitor whether phone numbers are registered on WhatsApp.
 
 ## Install and run on Windows
 
@@ -184,7 +185,8 @@ Core bot settings:
 | --- | --- |
 | `TELEGRAM_BOT_TOKEN` | Main bot token |
 | `TELEGRAM_ADMIN_ID` | Numeric owner Telegram ID |
-| `TELEGRAM_DATABASE_PATH` | Owner's evidence database. A separate `members.db` in the same directory stores membership and billing data. |
+| `MONGODB_URI` | MongoDB connection URI (only application database; never commit a real value). |
+| `MONGODB_DB` | MongoDB database name (default `mysocialagent`). Test mode requires a name containing `sandbox`. |
 | `EVIDENCE_DIRECTORY` | Private evidence storage path |
 | `BOT_TIMEZONE` | Display and schedule timezone |
 | `TESTER_IDS` | Comma-separated tester IDs for private testing |
@@ -194,7 +196,7 @@ Case exports are sent directly to Telegram. The current export handlers do not r
 
 Owner monitoring uses `INSTAGRAM_MONITOR_ENABLED`, `INSTAGRAM_ACCESS_TOKEN`, `INSTAGRAM_FACEBOOK_IG_ID`, `INSTAGRAM_API_VERSION` and `INSTAGRAM_MONITOR_INTERVAL_SECONDS`. Member monitoring uses `IG_ACCOUNT_<Telegram user ID>` and `IG_TOKEN_<Telegram user ID>`. WhatsApp uses `WHATSAPP_TOKEN`, `WHATSAPP_PHONE_ID`, `WHATSAPP_TEMPLATE`, `WHATSAPP_LANGUAGE` and `WHATSAPP_TO_<Telegram user ID>`. See the [operations guide](docs/OPERATIONS.md) for setup.
 
-Payment settings include `PAYMENTS_MODE`, `STARS_ENABLED`, `RAZORPAY_ENABLED`, Razorpay credentials and webhook secret, plus pricing, test, and live approval gates. Keep the mode `off` unless a separately configured test or live deployment is intended. Test mode requires an isolated database and evidence path under the sandbox directory; it also requires a dedicated Telegram test bot. Follow [docs/OPERATIONS.md](docs/OPERATIONS.md) and [docs/LAUNCH.md](docs/LAUNCH.md), not production credentials copied into a test setup.
+Payment settings include `PAYMENTS_MODE`, `STARS_ENABLED`, `RAZORPAY_ENABLED`, Razorpay credentials and webhook secret, plus pricing, test, and live approval gates. Keep the mode `off` unless a separately configured test or live deployment is intended. Test mode requires an isolated sandbox MongoDB database (a `MONGODB_DB` name containing `sandbox`), a sandbox evidence path, and a dedicated Telegram test bot. Follow [docs/OPERATIONS.md](docs/OPERATIONS.md) and [docs/LAUNCH.md](docs/LAUNCH.md), not production credentials copied into a test setup.
 
 ## Data, privacy, and security
 

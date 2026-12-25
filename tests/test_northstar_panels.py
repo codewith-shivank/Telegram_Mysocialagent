@@ -8,19 +8,21 @@ from unittest.mock import AsyncMock, patch
 
 from evidence_store import Store
 from telegram_evidence import Interface
+from tests.mongo_fixture import drop_database, fresh_database
 
 
 class Panels(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         root = Path(self.tmp.name)
-        self.store = Store(root / "db.sqlite", root / "evidence")
+        self.mongo_client, self.mongo_db = fresh_database()
+        self.store = Store(self.mongo_db, "main", root / "evidence")
         self.ui = Interface(self.store, 42, UTC)
         self.ctx = SimpleNamespace(user_data={}, bot=AsyncMock())
         self.show = AsyncMock()
 
     def tearDown(self):
-        self.store.conn.close()
+        drop_database(self.mongo_client, self.mongo_db)
         self.tmp.cleanup()
 
     async def handle(self, action):
@@ -95,14 +97,11 @@ class Panels(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.ui.panels.events), 0)
         await self.handle("log:check")
         self.assertIn("Database OK", self.show.await_args.args[0])
-        other_store = Store(Path(self.tmp.name) / "other.db", Path(self.tmp.name) / "other")
-        try:
-            other = Interface(other_store, 43, UTC, allow_meta=False, allow_linked_instagram=False)
-            self.ui.panels.put("interval", 60)
-            self.assertEqual(other.panels.get("interval", 30), 30)
-            self.assertEqual(len(other.panels.events), 0)
-        finally:
-            other_store.conn.close()
+        other_store = Store(self.mongo_db, "user:43", Path(self.tmp.name) / "other")
+        other = Interface(other_store, 43, UTC, allow_meta=False, allow_linked_instagram=False)
+        self.ui.panels.put("interval", 60)
+        self.assertEqual(other.panels.get("interval", 30), 30)
+        self.assertEqual(len(other.panels.events), 0)
 
     async def test_muted_alerts_skip_delivery_without_stopping_checks(self):
         import asyncio

@@ -98,7 +98,7 @@ The reference prices below are advertised starting prices per month. Local figur
 | Reasonable inference | A service retains account, target and plan information. The advertised operation would need scheduled checks, a way to compare successive results and alert delivery. A single process or several services could provide this behavior. |
 | Unknown | Programming language, Telegram framework, polling versus webhooks, database, hosting, scheduler, network architecture, platform data sources, WhatsApp bridge library, Discord transport and crypto provider. Telegram Web is the client. Its code cannot identify the remote bot's server stack. |
 
-The **local stack** is directly visible in [requirements](../../requirements-telegram.txt), [startup](../../telegram_evidence.py), [workers](../../workers.py), [billing](../../billing.py) and the [portal](../../portal.py). It uses Python, python-telegram-bot 22.6 with long polling, asyncio, SQLite, HTTPX, Pillow, ReportLab, Starlette and Uvicorn. The presence of these components locally is no evidence that the reference uses them.
+The **local stack** is directly visible in [requirements](../../requirements-telegram.txt), [startup](../../telegram_evidence.py), [workers](../../workers.py), [billing](../../billing.py) and the [portal](../../portal.py). It uses Python, python-telegram-bot 22.6 with long polling, asyncio, MongoDB, HTTPX, Pillow, ReportLab, Starlette and Uvicorn. The presence of these components locally is no evidence that the reference uses them.
 
 ## What the local project already adds
 

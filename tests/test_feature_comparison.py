@@ -2,7 +2,6 @@ import hashlib
 import hmac
 import json
 import os
-import sqlite3
 import tempfile
 import unittest
 from datetime import UTC
@@ -14,14 +13,22 @@ import httpx
 
 from billing import Billing
 from commands import REFERENCE_COMMANDS, resolve_command
-from evidence_store import APP_ID, Store
+from evidence_store import Store
 from i18n import LANGUAGES, t
 from membership import DAY, HOUR, Ledger, now
 from portal import create_app
 from providers import ProviderOutcome, SimulatedProvider, check_public_web, check_reddit_post
 from telegram_evidence import HOME, Interface, PublicRouter
 from tenants import TenantManager
-from watches import add_watch, get_watch, parse_target, reconcile_expiry, toggle_pause_watch
+from tests.mongo_fixture import drop_database, fresh_database
+from watches import (
+    add_watch,
+    get_watch,
+    list_watch_events,
+    parse_target,
+    reconcile_expiry,
+    toggle_pause_watch,
+)
 from workers import deliver, enqueue_owner_instagram_alert, scan_workspace_watches
 
 
@@ -59,10 +66,10 @@ class FeatureComparisonTests(unittest.IsolatedAsyncioTestCase):
         self.root = Path(self.tmp.name).resolve()
         self.sandbox = self.root / "sandbox"
         self.sandbox.mkdir()
-        self.l = Ledger(self.sandbox)
-        self.addCleanup(self.l.db.close)
-        self.store = Store(self.sandbox / "telegram.db", self.sandbox / "evidence")
-        self.addCleanup(self.store.conn.close)
+        self.mongo_client, self.mongo_db = fresh_database()
+        self.addCleanup(drop_database, self.mongo_client, self.mongo_db)
+        self.l = Ledger(self.mongo_db)
+        self.store = Store(self.mongo_db, "main", self.sandbox / "evidence")
         self.router = PublicRouter(Interface(self.store, 42, UTC), self.sandbox / "users", UTC)
         self.addCleanup(self.router.close)
         self.s = self.router.connect(self.l)
@@ -121,7 +128,7 @@ class FeatureComparisonTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.l.active(43)["tier"], "Trial")
         # Repeat /start never grants a second trial
         await self.send("/start", uid=43)
-        self.assertEqual(self.l.sql("SELECT count(*) FROM grants WHERE uid=43").fetchone()[0], 1)
+        self.assertEqual(self.l.grants_c.count_documents({"uid": 43}), 1)
 
         # /id returns copyable ID in private chat, masked elsewhere
         await self.send("/id", uid=43)
@@ -181,7 +188,7 @@ class FeatureComparisonTests(unittest.IsolatedAsyncioTestCase):
         # Manual observation never auto-enrolls
         await self.send("/add @1 ACTIVE", uid=43)
         ui43 = self.router.user_interface(43)
-        self.assertEqual(ui43.store.conn.execute("SELECT count(*) FROM watches").fetchone()[0], 0)
+        self.assertEqual(ui43.store.db["watches"].count_documents({"tenant": ui43.store.tenant}), 0)
 
         # Bare /add wizard -> scheduled watch -> Instagram profile URL -> review -> confirm
         await self.send("/add", uid=43)
@@ -197,25 +204,26 @@ class FeatureComparisonTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("already watched as #1", q.edit_message_text.await_args.args[0])
 
         # Cooldown respected by Check now
-        with ui43.store.conn:
-            ui43.store.conn.execute("UPDATE watches SET next_due=? WHERE id=1", (now() + 500,))
+        ui43.store.db["watches"].update_one(
+            {"tenant": ui43.store.tenant, "id": 1}, {"$set": {"next_due": now() + 500}}
+        )
         q = await self.tap("wchk:1", uid=43)
         self.assertIn("Cooldown active", q.edit_message_text.await_args.args[0])
 
         # Pause & resume
         await self.tap("wpause:1", uid=43)
-        self.assertEqual(get_watch(ui43.store.conn, 1)[18], 1)  # paused
+        self.assertEqual(get_watch(ui43.store.db, ui43.store.tenant, 1)["paused"], 1)
         await self.tap("wpause:1", uid=43)
-        self.assertEqual(get_watch(ui43.store.conn, 1)[18], 0)
+        self.assertEqual(get_watch(ui43.store.db, ui43.store.tenant, 1)["paused"], 0)
 
         # Ambiguous numeric /remove 1 (matches Watch #1 AND manual @1)
         await self.send("/remove 1", uid=43)
         self.assertIn("Multiple targets match", self.msg.reply_text.await_args.args[0])
         await self.tap("wrempick:w:1", uid=43)
         await self.tap("wremok:1", uid=43)
-        self.assertEqual(get_watch(ui43.store.conn, 1)[20], 1)  # removed=1, history retained
+        self.assertEqual(get_watch(ui43.store.db, ui43.store.tenant, 1)["removed"], 1)
         self.assertGreaterEqual(
-            ui43.store.conn.execute("SELECT count(*) FROM watch_events WHERE watch_id=1").fetchone()[0], 1
+            ui43.store.db["watch_events"].count_documents({"tenant": ui43.store.tenant, "watch_id": 1}), 1
         )
 
     async def test_ssrf_web_security_and_reddit_moderator_removal(self):
@@ -270,12 +278,17 @@ class FeatureComparisonTests(unittest.IsolatedAsyncioTestCase):
         # Enable Discord + WhatsApp for user 44 (via Premium or owner test setup)
         with patch("membership.now", return_value=1000):
             self.l.grant(44, "Premium", 30, "test_prem_44")
-        self.l.sql(
-            "UPDATE members SET discord_enabled=1, discord_target='https://discord.com/api/webhooks/1/tok', wa=1, wa_verified=1, wa_number='919876543210' WHERE uid=44"
+        self.l.update_member(
+            44,
+            discord_enabled=1,
+            discord_target="https://discord.com/api/webhooks/1/tok",
+            wa=1,
+            wa_verified=1,
+            wa_number="919876543210",
         )
         ui44 = self.router.user_interface(44)
         parsed = parse_target("https://instagram.com/demo_brand")
-        wid, _ = add_watch(ui44.store.conn, parsed, 30, now_ts=1000, trial_eligible=True)
+        wid, _ = add_watch(ui44.store.db, ui44.store.tenant, parsed, 30, now_ts=1000, trial_eligible=True)
 
         # Simulated clock & deterministic provider
         sim_clock = [1000]
@@ -315,21 +328,22 @@ class FeatureComparisonTests(unittest.IsolatedAsyncioTestCase):
         await step(30)   # UNAVAILABLE #2 -> CONFIRMED REMOVED!
         await step(30)   # Repeat UNAVAILABLE -> no duplicate alert
 
-        # Simulate worker restart by closing and reopening Store
-        ui44.store.conn.close()
-        reopened = Store(self.sandbox / "users" / "44" / "telegram.db", self.sandbox / "users" / "44" / "evidence")
+        # Simulate worker restart with a fresh Store over the same data
+        reopened = Store(self.mongo_db, "user:44", self.sandbox / "users" / "44" / "evidence")
         ui44.store = reopened
         await step(30)   # ACTIVE #1 (unconfirmed)
         await step(30)   # ACTIVE #2 -> CONFIRMED RECOVERED!
 
-        events = reopened.conn.execute("SELECT event_type FROM watch_events WHERE watch_id=? ORDER BY id", (wid,)).fetchall()
-        self.assertEqual([e[0] for e in events], ["BASELINE", "REMOVED", "RECOVERED"])
+        events = list_watch_events(reopened.db, reopened.tenant, wid, limit=50)
+        self.assertEqual(
+            [e["event_type"] for e in reversed(events)], ["BASELINE", "REMOVED", "RECOVERED"]
+        )
         self.assertEqual(tg_bot.send_message.await_count, 2)
         self.assertEqual(len(dc_sent), 2)
         self.assertEqual(len(wa_sent), 2)
 
         # Repeat with Removed muted -> both events stored, only RECOVERED delivered
-        self.l.sql("UPDATE members SET alert_removed=0 WHERE uid=44")
+        self.l.update_member(44, alert_removed=0)
         tg_bot.send_message.reset_mock()
         dc_sent.clear()
         wa_sent.clear()
@@ -345,25 +359,28 @@ class FeatureComparisonTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("RECOVERED", tg_bot.send_message.await_args.kwargs["text"])
         self.assertEqual(len(dc_sent), 1)
         self.assertEqual(len(wa_sent), 1)
-        events_all = reopened.conn.execute("SELECT event_type FROM watch_events WHERE watch_id=? ORDER BY id", (wid,)).fetchall()
-        self.assertEqual([e[0] for e in events_all], ["BASELINE", "REMOVED", "RECOVERED", "REMOVED", "RECOVERED"])
+        events_all = list_watch_events(reopened.db, reopened.tenant, wid, limit=50)
+        self.assertEqual(
+            [e["event_type"] for e in reversed(events_all)],
+            ["BASELINE", "REMOVED", "RECOVERED", "REMOVED", "RECOVERED"],
+        )
 
         # Expiry pauses ineligible watches without overriding manual pause, renewal restores eligible ones
-        wid_manual, _ = add_watch(reopened.conn, parse_target("https://facebook.com/page1"), 60, now_ts=sim_clock[0], trial_eligible=True)
-        toggle_pause_watch(reopened.conn, wid_manual, sim_clock[0])  # manual pause = 1
-        reconcile_expiry(reopened.conn, 0, False, set(), sim_clock[0])
-        self.assertEqual(get_watch(reopened.conn, wid)[19], 1)  # expiry_paused=1
-        self.assertEqual(get_watch(reopened.conn, wid_manual)[18], 1)  # manual pause preserved
-        reconcile_expiry(reopened.conn, 15, False, {"instagram", "facebook", "tiktok"}, sim_clock[0])
-        self.assertEqual(get_watch(reopened.conn, wid)[19], 0)  # restored
-        self.assertEqual(get_watch(reopened.conn, wid_manual)[18], 1)  # manual pause STILL preserved!
+        wid_manual, _ = add_watch(reopened.db, reopened.tenant, parse_target("https://facebook.com/page1"), 60, now_ts=sim_clock[0], trial_eligible=True)
+        toggle_pause_watch(reopened.db, reopened.tenant, wid_manual, sim_clock[0])  # manual pause = 1
+        reconcile_expiry(reopened.db, reopened.tenant, 0, False, set(), sim_clock[0])
+        self.assertEqual(get_watch(reopened.db, reopened.tenant, wid)["expiry_paused"], 1)
+        self.assertEqual(get_watch(reopened.db, reopened.tenant, wid_manual)["paused"], 1)
+        reconcile_expiry(reopened.db, reopened.tenant, 15, False, {"instagram", "facebook", "tiktok"}, sim_clock[0])
+        self.assertEqual(get_watch(reopened.db, reopened.tenant, wid)["expiry_paused"], 0)  # restored
+        self.assertEqual(get_watch(reopened.db, reopened.tenant, wid_manual)["paused"], 1)  # manual pause STILL preserved!
 
     async def test_owner_routing_wa_connect_status_callback_and_presence(self):
         # Configured number alone never sends WhatsApp to owner without opt-in
         os.environ["WHATSAPP_TO_42"] = "919999999999"
         enqueue_owner_instagram_alert(self.l, 42, ["Followers: 10 -> 11"])
-        self.assertEqual(self.l.sql("SELECT count(*) FROM queue WHERE uid=42 AND kind='wa'").fetchone()[0], 0)
-        self.assertEqual(self.l.sql("SELECT count(*) FROM queue WHERE uid=42 AND kind='owner_alert'").fetchone()[0], 1)
+        self.assertEqual(self.l.queue_c.count_documents({"uid": 42, "kind": "wa"}), 0)
+        self.assertEqual(self.l.queue_c.count_documents({"uid": 42, "kind": "owner_alert"}), 1)
 
         # Guided /waconnect flow + /wastatus + /hooks/whatsapp callback
         await self.send("/start", uid=43)
@@ -390,7 +407,7 @@ class FeatureComparisonTests(unittest.IsolatedAsyncioTestCase):
             r = await c.post("/hooks/whatsapp", content=payload, headers={"X-Hub-Signature-256": sig})
             self.assertEqual(r.status_code, 200)
         self.assertEqual(
-            self.l.sql("SELECT status FROM delivery_log WHERE provider_ref='wamid.123'").fetchone()[0],
+            self.l.delivery_c.find_one({"provider_ref": "wamid.123"})["status"],
             "delivered",
         )
 
@@ -402,7 +419,7 @@ class FeatureComparisonTests(unittest.IsolatedAsyncioTestCase):
         await self.tap("wpresence:sim:leave", uid=43)
         await self.tap("wpresence:sim:return", uid=43)
         self.assertEqual(
-            self.l.sql("SELECT count(*) FROM events WHERE uid=43 AND category LIKE 'sim_wa_presence_%'").fetchone()[0],
+            self.l.events_c.count_documents({"uid": 43, "category": {"$regex": "^sim_wa_presence_"}}),
             2,
         )
 
@@ -465,46 +482,46 @@ class FeatureComparisonTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(tm.get("t2")["enabled"])
         self.assertEqual(len(tm.sales_report()), 2)
 
-    def test_repeatable_migrations_on_old_databases(self):
-        old_dir = self.root / "old"
-        old_dir.mkdir()
-        # Synthetic old-format members.db (pre-migration v0)
-        mdb = sqlite3.connect(old_dir / "members.db")
-        mdb.executescript("""
-            CREATE TABLE plans(tier TEXT PRIMARY KEY, targets INTEGER, cases INTEGER, mib INTEGER,
-                minutes INTEGER, priority INTEGER, whatsapp INTEGER, inr30 INTEGER, inr365 INTEGER, xtr30 INTEGER, xtr365 INTEGER);
-            CREATE TABLE members(uid INTEGER PRIMARY KEY, joined INTEGER, seen INTEGER, invite TEXT UNIQUE,
-                ref INTEGER, source TEXT, blocked INTEGER DEFAULT 0, minutes INTEGER DEFAULT 0,
-                mute INTEGER DEFAULT 0, wa INTEGER DEFAULT 0, news INTEGER DEFAULT 0, requests INTEGER DEFAULT 0, checks INTEGER DEFAULT 0);
-            INSERT INTO members(uid, joined, seen, invite, source) VALUES(99, 100, 100, 'inv99', 'direct');
-            CREATE TABLE grants(id INTEGER PRIMARY KEY, uid INTEGER, tier TEXT, start INTEGER, stop INTEGER, source TEXT UNIQUE, void INTEGER DEFAULT 0);
-            CREATE TABLE coupons(code TEXT PRIMARY KEY, tier TEXT, days INTEGER, remaining INTEGER, expires INTEGER);
-            CREATE TABLE tickets(id INTEGER PRIMARY KEY, uid INTEGER, body TEXT, created INTEGER, answer TEXT);
-            CREATE TABLE queue(id INTEGER PRIMARY KEY, uid INTEGER, body TEXT, kind TEXT, priority INTEGER, due INTEGER, attempts INTEGER DEFAULT 0, tag TEXT UNIQUE, done INTEGER DEFAULT 0);
-            CREATE TABLE events(at INTEGER, category TEXT, uid INTEGER);
-            CREATE TABLE health(name TEXT PRIMARY KEY, at INTEGER);
-        """)
-        mdb.close()
-        # Run migration twice
-        l1 = Ledger(old_dir)
-        l1.db.close()
-        l2 = Ledger(old_dir)
-        self.assertEqual(l2.sql("SELECT count(*) FROM members WHERE uid=99").fetchone()[0], 1)
-        self.assertEqual(l2.sql("SELECT count(*) FROM schema_migrations").fetchone()[0], 2)
-        self.assertEqual(l2.sql("PRAGMA integrity_check").fetchone()[0], "ok")
-        l2.db.close()
+    def test_repeatable_initialization_is_idempotent(self):
+        # MongoDB equivalent of the old repeatable-migration test: building
+        # the Ledger/Store twice over the same database must be idempotent
+        # (indexes created once, defaults seeded once, data preserved).
+        client, db = fresh_database()
+        self.addCleanup(drop_database, client, db)
+        l1 = Ledger(db)
+        l1.register(99)
+        plans_after_first = l1.plans_c.count_documents({})
+        l2 = Ledger(db)
+        self.assertEqual(l2.plans_c.count_documents({}), plans_after_first)
+        self.assertEqual(l2.members_c.count_documents({"_id": 99}), 1)
+        self.assertTrue(
+            any(d.get("unique") for d in l2.members_c.list_indexes())
+        )
+        self.assertTrue(
+            any(d.get("unique") for d in l2.grants_c.list_indexes())
+        )
 
-        # Synthetic v1 Store migrated twice
-        sconn = sqlite3.connect(old_dir / "telegram.db")
-        sconn.executescript(f"""
-            CREATE TABLE cases(id TEXT PRIMARY KEY, original TEXT, copy TEXT, fields TEXT, created TEXT, UNIQUE(original,copy));
-            CREATE TABLE evidence(id TEXT PRIMARY KEY, cid TEXT REFERENCES cases(id), name TEXT, received TEXT, bytes INTEGER, sha256 TEXT, path TEXT);
-            PRAGMA application_id={APP_ID}; PRAGMA user_version=1;
-        """)
-        sconn.close()
-        st1 = Store(old_dir / "telegram.db", old_dir / "ev")
-        st1.conn.close()
-        st2 = Store(old_dir / "telegram.db", old_dir / "ev")
-        self.assertEqual(st2.conn.execute("SELECT count(*) FROM schema_migrations").fetchone()[0], 2)
-        self.assertEqual(st2.conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
-        st2.conn.close()
+        st1 = Store(db, "main", self.root / "ev")
+        cid, created = st1.save(
+            [
+                "Original artwork",
+                "Portfolio",
+                "https://example.org/art",
+                "Website",
+                "https://example.net/copy",
+                "",
+                "",
+                "",
+                "",
+                "",
+            ]
+        )
+        self.assertTrue(created)
+        st2 = Store(db, "main", self.root / "ev")
+        self.assertEqual(st2.fields(cid)[0], "Original artwork")
+        self.assertTrue(
+            any(
+                list(d["key"].keys()) == ["tenant", "original", "copy"]
+                for d in st2.cases_c.list_indexes()
+            )
+        )

@@ -20,6 +20,7 @@ from starlette.routing import Route
 from billing import Billing, verify
 from member_panels import POLICIES
 from membership import Denied, Ledger, enabled, now
+from mongo_db import get_database
 from settings import load_settings
 
 
@@ -68,7 +69,7 @@ async def instagram(request, raw, l):
             ):
                 continue
             digest = hashlib.sha256(message["mid"].encode()).hexdigest()
-            if not l.sql("INSERT OR IGNORE INTO dm_events VALUES(?,?)", (digest, now())).rowcount:
+            if not l.mark_once("dm_events", digest):
                 continue
             try:
                 async with httpx.AsyncClient(timeout=6, trust_env=False) as client:
@@ -84,9 +85,9 @@ async def instagram(request, raw, l):
                     )
                     response.raise_for_status()
             except httpx.HTTPError:
-                l.sql("DELETE FROM dm_events WHERE digest=?", (digest,))
+                l.db["dm_events"].delete_one({"_id": digest})
                 raise
-    l.sql("DELETE FROM dm_events WHERE at<?", (now() - 86400,))
+    l.prune_once("dm_events", now() - 86400)
     return PlainTextResponse("OK")
 
 
@@ -117,27 +118,25 @@ async def whatsapp_hook(request, raw, l):
                 if not wamid or state not in ("sent", "delivered", "read", "failed"):
                     continue
                 digest = hashlib.sha256(f"{wamid}:{state}".encode()).hexdigest()
-                if not l.sql("INSERT OR IGNORE INTO wa_events VALUES(?,?)", (digest, now())).rowcount:
+                if not l.mark_once("wa_events", digest):
                     continue
                 mapped = "delivered" if state in ("delivered", "read") else ("failed" if state == "failed" else "accepted")
-                l.sql(
-                    "UPDATE delivery_log SET status=?, updated_at=? WHERE channel='wa' AND provider_ref=?",
-                    (mapped, now(), wamid),
+                l.delivery_c.update_many(
+                    {"channel": "wa", "provider_ref": wamid},
+                    {"$set": {"status": mapped, "updated_at": now()}},
                 )
-    l.sql("DELETE FROM wa_events WHERE at<?", (now() - 86400,))
+    l.prune_once("wa_events", now() - 86400)
     return PlainTextResponse("OK")
 
 
 def create_app(ledger=None):
     if ledger is None:
         load_settings()
-        ledger = Ledger(
-            Path(os.getenv("TELEGRAM_DATABASE_PATH", "private-data/telegram.db")).resolve().parent
-        )
+        ledger = Ledger(get_database())
     l = ledger
     b = Billing(l)
-    l.sql("CREATE TABLE IF NOT EXISTS dm_events(digest TEXT PRIMARY KEY,at INTEGER)")
-    l.sql("CREATE TABLE IF NOT EXISTS wa_events(digest TEXT PRIMARY KEY,at INTEGER)")
+    l.db["dm_events"].create_index("_id", unique=True)
+    l.db["wa_events"].create_index("_id", unique=True)
     origin = os.getenv("PORTAL_ORIGIN", "")
     limits = OrderedDict()
 
@@ -146,10 +145,7 @@ def create_app(ledger=None):
         if path in ("/privacy", "/terms", "/refund"):
             return PlainTextResponse(POLICIES[path[1:]])
         if path == "/health":
-            heartbeat = l.sql(
-                "SELECT count(*) FROM health WHERE name IN ('dispatcher','scheduler') AND at>?",
-                (now() - 240,),
-            ).fetchone()[0]
+            heartbeat = l.health_recent_count(("dispatcher", "scheduler"), now() - 240)
             return PlainTextResponse(
                 "ready" if heartbeat == 2 else "unavailable", 200 if heartbeat == 2 else 503
             )
@@ -218,23 +214,20 @@ def create_app(ledger=None):
             return response
         uid = b.authenticate(request.cookies.get(cookie, ""), "session")
         if path == "/logout":
-            l.sql("DELETE FROM web_login WHERE uid=?", (uid,))
+            b.web_login_c.delete_many({"uid": int(uid)})
             response = JSONResponse({"ok": True})
             response.delete_cookie(cookie, secure=True, httponly=True, samesite="strict")
             return response
         if path == "/account":
             plans = [
-                dict(p)
-                for p in l.sql(
-                    "SELECT tier,targets,cases,mib,inr30,inr365 FROM plans ORDER BY rowid"
-                )
+                {k: p[k] for k in ("tier", "targets", "cases", "mib", "inr30", "inr365")}
+                for p in l.all_plans()
             ]
             receipts = [
-                dict(r)
-                for r in l.sql(
-                    "SELECT ref,tier,status,days,amount FROM orders WHERE uid=? AND currency='INR' ORDER BY rowid DESC LIMIT 12",
-                    (uid,),
-                )
+                {k: r[k] for k in ("ref", "tier", "status", "days", "amount")}
+                for r in b.orders_c.find({"uid": int(uid), "currency": "INR"})
+                .sort("_id", -1)
+                .limit(12)
             ]
             return JSONResponse(dict(tier=l.access(uid)["tier"], plans=plans, orders=receipts))
         if path == "/checkout":

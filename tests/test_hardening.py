@@ -23,6 +23,7 @@ from membership import Denied, Ledger, now
 from portal import create_app
 from providers import SafePinnedTransport, check_reddit_post, platform_capabilities, run_provider_check
 from telegram_evidence import Interface, PublicRouter
+from tests.mongo_fixture import drop_database, fresh_database
 from watches import add_watch, parse_target
 from workers import backup, deliver
 
@@ -100,11 +101,10 @@ class WorkspaceHardening(unittest.IsolatedAsyncioTestCase):
         d = tempfile.TemporaryDirectory()
         self.addCleanup(d.cleanup)
         self.root = Path(d.name).resolve()
-        self.l = Ledger(self.root)
-        self.addCleanup(self.l.db.close)
-        self.db = self.root / "telegram.db"
-        self.store = Store(self.db, self.root / "evidence")
-        self.addCleanup(self.store.conn.close)
+        self.mongo_client, self.mongo_db = fresh_database()
+        self.addCleanup(drop_database, self.mongo_client, self.mongo_db)
+        self.l = Ledger(self.mongo_db)
+        self.store = Store(self.mongo_db, "main", self.root / "evidence")
         self.router = PublicRouter(Interface(self.store, 42, UTC), self.root / "users", UTC)
         self.addCleanup(self.router.close)
         self.s = self.router.connect(self.l)
@@ -157,7 +157,16 @@ class WorkspaceHardening(unittest.IsolatedAsyncioTestCase):
             await self.s.handle(ui, "tenant:sales", "", self.ctx, show)
         self.assertEqual(self.s.tenants.list_tenants(), [])
 
-        with patch.dict(os.environ, {"SIMULATOR_ENABLED": "true"}):
+        # SIMULATOR_ENABLED alone (e.g. in a live deployment) must stay inert:
+        # sandbox flows also require PAYMENTS_MODE=test. See member_panels.
+        with patch.dict(os.environ, {"SIMULATOR_ENABLED": "true", "PAYMENTS_MODE": "live"}):
+            await self.send("/waconnect")
+            await self.tap("wa:number")
+            self.assertIn("sandbox-only", self.msg.reply_text.await_args.args[0])
+            self.assertFalse(self.l.member(43)["wa_pending_code"])
+        with patch.dict(
+            os.environ, {"SIMULATOR_ENABLED": "true", "PAYMENTS_MODE": "test"}
+        ):
             await self.send("/waconnect")
             await self.tap("wa:number")
             await self.send("919876543210")
@@ -180,14 +189,14 @@ class WorkspaceHardening(unittest.IsolatedAsyncioTestCase):
 
     async def test_admin_queue_review_for_ambiguous_timeouts(self):
         self.l.grant(43, "Premium", 30, "premium43")
-        self.l.sql("UPDATE members SET wa=1, wa_verified=1, wa_number='919876543210' WHERE uid=43")
+        self.l.update_member(43, wa=1, wa_verified=1, wa_number="919876543210")
         self.l.enqueue(43, "Alert body", "wa", tag="wa:watch:43:1")
         with patch.dict(os.environ, {"WHATSAPP_TOKEN": "tok", "WHATSAPP_PHONE_ID": "123", "WHATSAPP_TEMPLATE": "tpl"}):
             with patch("workers.whatsapp", new=AsyncMock(side_effect=asyncio.TimeoutError)):
                 await deliver(self.l, AsyncMock(), 42)
-        row = self.l.sql("SELECT id,done,attempts FROM queue").fetchone()
+        row = self.l.queue_c.find_one({})
         self.assertEqual((row["done"], row["attempts"]), (-1, 1))
-        logs = self.l.sql("SELECT status,dest_masked,error_code FROM delivery_log").fetchall()
+        logs = list(self.l.delivery_c.find({}))
         self.assertEqual(len(logs), 1)
         self.assertEqual((logs[0]["status"], logs[0]["dest_masked"], logs[0]["error_code"]),
                          ("timeout_review", "••••3210", "timeout"))
@@ -196,24 +205,24 @@ class WorkspaceHardening(unittest.IsolatedAsyncioTestCase):
         q = await self.tap("ops:queue", uid=42)
         self.assertIn("Alert body", q.edit_message_text.await_args.args[0])
         await self.tap(f"ops:qretry:{row['id']}", uid=42)
-        self.assertEqual(self.l.sql("SELECT done FROM queue WHERE id=?", (row["id"],)).fetchone()[0], 0)
+        self.assertEqual(self.l.queue_c.find_one({"_id": row["_id"]})["done"], 0)
         self.l.enqueue(43, "Second alert", "wa", tag="wa:watch:43:3")
         with patch("workers.whatsapp", new=AsyncMock(side_effect=asyncio.TimeoutError)):
             await deliver(self.l, AsyncMock(), 42)
-        second = self.l.sql("SELECT id FROM queue WHERE done=-1").fetchone()["id"]
+        second = self.l.queue_c.find_one({"done": -1})["id"]
         await self.tap("admin", uid=42)
         await self.tap("ops:queue", uid=42)
         await self.tap(f"ops:qdrop:{second}", uid=42)
-        self.assertEqual(self.l.sql("SELECT done FROM queue WHERE id=?", (second,)).fetchone()[0], 2)
+        self.assertEqual(self.l.queue_c.find_one({"id": second})["done"], 2)
 
     async def test_delivery_failure_logs_actual_destination(self):
         self.l.grant(43, "Premium", 30, "premium43")
-        self.l.sql("UPDATE members SET wa=1, wa_verified=1, wa_number='919876543210' WHERE uid=43")
+        self.l.update_member(43, wa=1, wa_verified=1, wa_number="919876543210")
         self.l.enqueue(43, "Alert body", "wa", tag="wa:watch:43:2")
         with patch.dict(os.environ, {"WHATSAPP_TOKEN": "tok", "WHATSAPP_PHONE_ID": "123", "WHATSAPP_TEMPLATE": "tpl"}):
             with patch("workers.whatsapp", new=AsyncMock(side_effect=RuntimeError("network"))):
                 await deliver(self.l, AsyncMock(), 42)
-        logs = self.l.sql("SELECT dest_masked,status,attempts FROM delivery_log").fetchall()
+        logs = list(self.l.delivery_c.find({}))
         self.assertEqual(len(logs), 1)
         self.assertEqual((logs[0]["dest_masked"], logs[0]["status"], logs[0]["attempts"]),
                          ("••••3210", "failed", 1))
@@ -222,21 +231,17 @@ class WorkspaceHardening(unittest.IsolatedAsyncioTestCase):
         external = self.root.parent / ("external-" + self.root.name)
         external.mkdir()
         self.addCleanup(lambda: __import__("shutil").rmtree(external, ignore_errors=True))
-        custom_db = external / "owner-data.db"
         custom_evidence = external / "owner-files"
-        store = Store(custom_db, custom_evidence)
-        store.conn.close()
         case_dir = custom_evidence / ("a" * 32)
         case_dir.mkdir(parents=True)
         (case_dir / "note.txt").write_text("evidence", encoding="utf-8")
 
-        backup(self.root, custom_evidence, custom_db)
+        backup(self.root, custom_evidence, self.mongo_db)
         snapshots = list((self.root / "backups").glob("daily-*"))
         self.assertEqual(len(snapshots), 1)
         snap = snapshots[0]
-        self.assertTrue((snap / "owner/telegram.db").is_file())
-        self.assertTrue((snap / ("owner/evidence/" + "a" * 32 + "/note.txt")).is_file())
-        self.assertTrue((snap / "members.db").is_file())
+        self.assertTrue((snap / "mongodb.zip").is_file())
+        self.assertTrue((snap / ("evidence/owner/" + "a" * 32 + "/note.txt")).is_file())
 
     def test_usage_and_exact_quota(self):
         ui = self.router.user_interface(43)
@@ -245,45 +250,51 @@ class WorkspaceHardening(unittest.IsolatedAsyncioTestCase):
         case_dir = ui.store.root / ("b" * 32)
         case_dir.mkdir()
         (case_dir / "pad.txt").write_bytes(b"x" * 1048576)
-        ui.store.conn.execute(
-            "INSERT INTO cases VALUES(?,NULL,NULL,?,?,?)", ("b" * 32, "[]", "now", "Draft")
+        ui.store.cases_c.insert_one(
+            {"_id": "b" * 32, "tenant": ui.store.tenant, "fields": [], "created": now(), "status": "Draft"}
         )
-        ui.store.conn.execute(
-            "INSERT INTO evidence VALUES('e1',?,?,?,?,?,?)",
-            ("b" * 32, "pad.txt", "now", 1048576, hashlib.sha256(b"x" * 1048576).hexdigest(), "pad.txt"),
+        ui.store.evidence_c.insert_one(
+            {
+                "_id": "e1",
+                "tenant": ui.store.tenant,
+                "cid": "b" * 32,
+                "name": "pad.txt",
+                "received": "now",
+                "bytes": 1048576,
+                "sha256": hashlib.sha256(b"x" * 1048576).hexdigest(),
+                "path": "pad.txt",
+            }
         )
-        ui.store.conn.commit()
-        self.l.sql("UPDATE plans SET mib=1 WHERE tier='Basic'")
+        self.l.plans_c.update_one({"_id": "Basic"}, {"$set": {"mib": 1}})
         self.l.check(ui, "mib", 0)  # exact quota is allowed
         with self.assertRaises(Denied):
             self.l.check(ui, "mib", 1)
 
-    def test_public_router_inflight_pin_prevents_connection_close(self):
+    def test_public_router_inflight_pin_prevents_eviction(self):
         router = PublicRouter(Interface(self.store, 42, UTC), self.root / "users", UTC)
         self.addCleanup(router.close)
         first = 1000
-        oldest = None
         for uid in range(first, first + 64):
-            ui = router.user_interface(uid)
-            if uid == first:
-                oldest = ui
+            router.user_interface(uid)
         router.pin(first)
         new_ui = router.user_interface(first + 64)
-        self.assertIsNotNone(oldest.store.conn.execute("SELECT 1").fetchone())
-        self.assertIsNotNone(new_ui.store.conn.execute("SELECT 1").fetchone())
+        # Pinned workspace is not evicted; the MongoDB client is shared and
+        # stays usable for every cached interface.
         self.assertIn(first, router.users)
+        self.assertIs(router.db, new_ui.store.db)
         router.unpin(first)
         router.user_interface(first + 65)
-        with self.assertRaises(Exception):
-            oldest.store.conn.execute("SELECT 1")
+        self.assertNotIn(first, router.users)
+        # Eviction only drops the cache entry: the workspace data persists.
+        reopened = router.user_interface(first)
+        self.assertEqual(reopened.store.tenant, f"user:{first}")
 
     async def test_stale_watch_callback_returns_invalid_input(self):
         parsed = parse_target("https://instagram.com/linked_user", "instagram", "profile")
         ui = self.router.user_interface(43)
-        wid, _ = add_watch(ui.store.conn, parsed, 900, now())
+        wid, _ = add_watch(ui.store.db, ui.store.tenant, parsed, 900, now())
         await self.send("/monitor")
-        ui.store.conn.execute("DELETE FROM watches WHERE id=?", (wid,))
-        ui.store.conn.commit()
+        ui.store.db["watches"].delete_one({"tenant": ui.store.tenant, "id": wid})
         await self.tap(f"wd:{wid}")
         self.assertIn("Invalid input", self.msg.reply_text.await_args.args[0])
 
@@ -310,10 +321,9 @@ class PortalHardening(unittest.IsolatedAsyncioTestCase):
         )
         env.start()
         self.addCleanup(env.stop)
-        d = tempfile.TemporaryDirectory()
-        self.addCleanup(d.cleanup)
-        self.l = Ledger(Path(d.name) / "sandbox")
-        self.addCleanup(self.l.db.close)
+        self.mongo_client, self.mongo_db = fresh_database()
+        self.addCleanup(drop_database, self.mongo_client, self.mongo_db)
+        self.l = Ledger(self.mongo_db)
         self.l.register(43)
         self.app = create_app(self.l)
 
@@ -346,10 +356,10 @@ class PortalHardening(unittest.IsolatedAsyncioTestCase):
                 r = await client.post("/hooks/whatsapp", content=payload, headers=headers)
                 self.assertEqual(r.status_code, 200)
         self.assertEqual(
-            self.l.sql("SELECT status FROM delivery_log WHERE provider_ref='wamid.123'").fetchone()[0],
+            self.l.delivery_c.find_one({"provider_ref": "wamid.123"})["status"],
             "delivered",
         )
-        self.assertEqual(self.l.sql("SELECT count(*) FROM wa_events").fetchone()[0], 1)
+        self.assertEqual(self.l.db["wa_events"].count_documents({}), 1)
 
     def test_i18n_key_parity(self):
         base = set(STRINGS["en"])
@@ -358,29 +368,72 @@ class PortalHardening(unittest.IsolatedAsyncioTestCase):
 
 
 class CliHardening(unittest.TestCase):
+    def setUp(self):
+        self.mongo_client, self.mongo_db = fresh_database()
+        self.addCleanup(drop_database, self.mongo_client, self.mongo_db)
+        self.real_server = not type(self.mongo_client).__module__.startswith("mongomock")
+
     def test_bot_env_file_hashonored_by_health_and_verify_evidence(self):
         root = Path(tempfile.mkdtemp())
         self.addCleanup(lambda: __import__("shutil").rmtree(root, ignore_errors=True))
-        db = root / "custom.db"
-        store = Store(db, root / "files")
-        store.conn.close()
-        ledger = Ledger(db.parent)
-        self.addCleanup(ledger.db.close)
-        ledger.sql("INSERT OR REPLACE INTO health VALUES('dispatcher',?)", (now(),))
-        ledger.sql("INSERT OR REPLACE INTO health VALUES('scheduler',?)", (now(),))
+        (root / "files").mkdir()
         env_file = root / "sandbox.env"
-        env_file.write_text(f"TELEGRAM_DATABASE_PATH={db}\nEVIDENCE_DIRECTORY={root / 'files'}\n", encoding="utf-8-sig")
         env = dict(os.environ, BOT_ENV_FILE=str(env_file))
-        health = subprocess.run([sys.executable, "health.py"], env=env, capture_output=True, text=True)
-        self.assertEqual(health.returncode, 0, health.stderr)
+        if self.real_server:
+            # Shared server: seed heartbeats, then point the subprocesses at
+            # the same database purely through the alternate env file.
+            ledger = Ledger(self.mongo_db)
+            ledger.set_health("dispatcher")
+            ledger.set_health("scheduler")
+            env_file.write_text(
+                f"MONGODB_URI={os.environ['MONGODB_URI']}\n"
+                f"MONGODB_DB={self.mongo_db.name}\n"
+                f"EVIDENCE_DIRECTORY={root / 'files'}\n",
+                encoding="utf-8-sig",
+            )
+            env.pop("MONGODB_URI", None)
+            env.pop("MONGODB_DB", None)
+            health = subprocess.run([sys.executable, "health.py"], env=env, capture_output=True, text=True)
+            self.assertEqual(health.returncode, 0, health.stderr)
+        else:
+            # mongomock cannot be shared across processes, so run the same
+            # CLI modules in-process with the fixture client injected while
+            # BOT_ENV_FILE still supplies the configuration. The subprocess
+            # end-to-end path above runs in CI against the real server.
+            import contextlib
+            import importlib
+            import io
+
+            import health as health_module
+
+            verify_module = importlib.import_module("verify-evidence")
+            Ledger(self.mongo_db).set_health("dispatcher")
+            Ledger(self.mongo_db).set_health("scheduler")
+            env_file.write_text(
+                "MONGODB_URI=mongodb://127.0.0.1:27017\n"
+                f"MONGODB_DB={self.mongo_db.name}\n"
+                f"EVIDENCE_DIRECTORY={root / 'files'}\n",
+                encoding="utf-8-sig",
+            )
+            with patch.dict(os.environ, {"BOT_ENV_FILE": str(env_file)}, clear=True), \
+                patch.object(health_module, "get_database", return_value=self.mongo_db), \
+                patch.object(verify_module, "get_database", return_value=self.mongo_db):
+                self.assertTrue(health_module.healthy())
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    self.assertEqual(verify_module.main(), 0)
+            self.assertIn("attachments checked: 0", output.getvalue())
+            return
         verify = subprocess.run([sys.executable, "verify-evidence.py"], env=env, capture_output=True, text=True)
         self.assertEqual(verify.returncode, 0, verify.stderr)
         self.assertIn("attachments checked: 0", verify.stdout)
 
     def test_cli_reports_safe_error_category(self):
-        env = dict(os.environ, TELEGRAM_BOT_TOKEN="bad", TELEGRAM_ADMIN_ID="42",
-                   TELEGRAM_DATABASE_PATH=str(Path(tempfile.gettempdir()) / "msa-cli-check.db"))
+        env = dict(os.environ, TELEGRAM_BOT_TOKEN="bad", TELEGRAM_ADMIN_ID="42")
+        env.pop("MONGODB_URI", None)
+        env.pop("MONGODB_DB", None)
+        env.pop("BOT_ENV_FILE", None)
         result = subprocess.run([sys.executable, "telegram_evidence.py"], env=env, capture_output=True, text=True)
         self.assertEqual(result.returncode, 1)
-        self.assertIn("Startup or polling failed (ValueError).", result.stderr)
+        self.assertIn("Startup or polling failed (MongoUnavailable).", result.stderr)
         self.assertNotIn("bad", result.stderr)

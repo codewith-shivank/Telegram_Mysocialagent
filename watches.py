@@ -1,10 +1,18 @@
-"""Workspace-scoped watch targets, normalization, migrations, and 2-step state machine."""
+"""Workspace-scoped watch targets, normalization, and 2-step state machine.
+
+Storage is MongoDB: watch documents live in the shared ``watches`` collection
+scoped by ``tenant``. Integer watch IDs (user-facing, per tenant) come from an
+atomic ``$inc`` counter. State transitions write the watch document first and
+then append the event — crash-safe without multi-document transactions.
+"""
 
 import json
 import re
 import time
 from datetime import UTC, datetime
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+from pymongo import ReturnDocument
 
 PLATFORMS = {
     "instagram": ("Instagram", ("profile", "post", "reel", "story")),
@@ -53,83 +61,50 @@ def duration_str(seconds):
     return f"{seconds // 86400}d {(seconds % 86400) // 3600}h"
 
 
-def migrate_workspace(conn):
-    """Versioned, repeatable migrations for workspace watch tables."""
-    conn.execute(
-        """CREATE TABLE IF NOT EXISTS schema_migrations(
-            version INTEGER PRIMARY KEY,
-            name TEXT NOT NULL,
-            applied_at INTEGER NOT NULL
-        )"""
+def _next_id(db, tenant, name):
+    doc = db["counters"].find_one_and_update(
+        {"_id": f"{tenant}:{name}"},
+        {"$inc": {"seq": 1}},
+        upsert=True,
+        return_document=ReturnDocument.AFTER,
     )
-    applied = {r[0] for r in conn.execute("SELECT version FROM schema_migrations")}
-    now_ts = int(time.time())
-    if 1 not in applied:
-        conn.executescript(
-            """BEGIN;
-            CREATE TABLE IF NOT EXISTS watches(
-                id INTEGER PRIMARY KEY,
-                platform TEXT NOT NULL,
-                target_type TEXT NOT NULL,
-                handle_or_url TEXT NOT NULL,
-                canonical_key TEXT NOT NULL UNIQUE,
-                display_label TEXT NOT NULL,
-                mode TEXT NOT NULL DEFAULT 'scheduled',
-                status TEXT NOT NULL DEFAULT 'PENDING',
-                latest_result TEXT NOT NULL DEFAULT 'PENDING',
-                consecutive_kind TEXT,
-                consecutive_count INTEGER NOT NULL DEFAULT 0,
-                state_since INTEGER NOT NULL,
-                last_attempt INTEGER,
-                last_success INTEGER,
-                next_due INTEGER,
-                interval_sec INTEGER NOT NULL DEFAULT 3600,
-                failures INTEGER NOT NULL DEFAULT 0,
-                latency_ms INTEGER,
-                paused INTEGER NOT NULL DEFAULT 0,
-                expiry_paused INTEGER NOT NULL DEFAULT 0,
-                removed INTEGER NOT NULL DEFAULT 0,
-                trial_eligible INTEGER NOT NULL DEFAULT 0,
-                meta_json TEXT NOT NULL DEFAULT '{}',
-                created_at INTEGER NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS watch_events(
-                id INTEGER PRIMARY KEY,
-                watch_id INTEGER REFERENCES watches(id),
-                event_type TEXT NOT NULL,
-                from_state TEXT,
-                to_state TEXT NOT NULL,
-                duration_sec INTEGER NOT NULL DEFAULT 0,
-                occurred_at INTEGER NOT NULL,
-                summary TEXT NOT NULL,
-                source TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS watch_channels(
-                id INTEGER PRIMARY KEY CHECK(id=1),
-                master_enabled INTEGER NOT NULL DEFAULT 1,
-                removed_enabled INTEGER NOT NULL DEFAULT 1,
-                recovered_enabled INTEGER NOT NULL DEFAULT 1,
-                telegram_enabled INTEGER NOT NULL DEFAULT 1,
-                discord_enabled INTEGER NOT NULL DEFAULT 0,
-                whatsapp_enabled INTEGER NOT NULL DEFAULT 0
-            );
-            INSERT OR IGNORE INTO watch_channels(id) VALUES(1);
-            COMMIT;"""
-        )
-        conn.execute(
-            "INSERT OR IGNORE INTO schema_migrations VALUES(1, 'watches_v1', ?)", (now_ts,)
-        )
-    if 2 not in applied:
-        conn.executescript(
-            """BEGIN;
-            CREATE INDEX IF NOT EXISTS idx_watches_due ON watches(removed, paused, expiry_paused, next_due);
-            CREATE INDEX IF NOT EXISTS idx_watch_events_wid ON watch_events(watch_id, occurred_at);
-            COMMIT;"""
-        )
-        conn.execute(
-            "INSERT OR IGNORE INTO schema_migrations VALUES(2, 'watches_v2_indexes', ?)", (now_ts,)
-        )
-    conn.commit()
+    return doc["seq"]
+
+
+def _pub(doc):
+    if doc is None:
+        return None
+    out = dict(doc)
+    out.pop("_id", None)
+    return out
+
+
+def migrate_workspace(db, tenant):
+    """Idempotent index/singleton setup for one tenant workspace."""
+    tenant = str(tenant)
+    db["watches"].create_index([("tenant", 1), ("canonical_key", 1)], unique=True)
+    db["watches"].create_index([("tenant", 1), ("id", 1)], unique=True)
+    db["watches"].create_index(
+        [("tenant", 1), ("removed", 1), ("paused", 1), ("expiry_paused", 1), ("next_due", 1)]
+    )
+    db["watch_events"].create_index([("tenant", 1), ("watch_id", 1), ("_id", -1)])
+    db["watch_events"].create_index([("tenant", 1), ("event_type", 1)])
+    db["watch_channels"].update_one(
+        {"_id": tenant},
+        {
+            "$setOnInsert": {
+                "_id": tenant,
+                "tenant": tenant,
+                "master_enabled": 1,
+                "removed_enabled": 1,
+                "recovered_enabled": 1,
+                "telegram_enabled": 1,
+                "discord_enabled": 0,
+                "whatsapp_enabled": 0,
+            }
+        },
+        upsert=True,
+    )
 
 
 def _clean_url(raw):
@@ -256,68 +231,210 @@ def parse_target(raw, platform=None, target_type=None):
     }
 
 
-def add_watch(conn, parsed, interval_sec, now_ts=None, *, trial_eligible=False):
+def _watches(db):
+    return db["watches"]
+
+
+def _events(db):
+    return db["watch_events"]
+
+
+def _insert_event(db, tenant, wid, event_type, from_state, to_state, duration_sec, at_ts, summary, source):
+    event_id = _next_id(db, tenant, "watch_events")
+    _events(db).insert_one(
+        {
+            "id": event_id,
+            "tenant": str(tenant),
+            "watch_id": wid,
+            "event_type": event_type,
+            "from_state": from_state,
+            "to_state": to_state,
+            "duration_sec": duration_sec,
+            "occurred_at": at_ts,
+            "summary": summary,
+            "source": source,
+        }
+    )
+    return event_id
+
+
+def add_watch(db, tenant, parsed, interval_sec, now_ts=None, *, trial_eligible=False):
+    tenant = str(tenant)
     now_ts = int(time.time()) if now_ts is None else int(now_ts)
-    existing = conn.execute(
-        "SELECT id, removed FROM watches WHERE canonical_key=?", (parsed["canonical_key"],)
-    ).fetchone()
-    if existing and existing[1] == 0:
-        return existing[0], False
-    if existing and existing[1] == 1:
-        wid = existing[0]
-        with conn:
-            conn.execute(
-                """UPDATE watches SET removed=0, paused=0, expiry_paused=0, status='PENDING',
-                   latest_result='PENDING', consecutive_kind=NULL, consecutive_count=0,
-                   state_since=?, next_due=?, interval_sec=?, failures=0, trial_eligible=?
-                   WHERE id=?""",
-                (now_ts, now_ts, interval_sec, int(bool(trial_eligible)), wid),
-            )
-        return wid, True
-    with conn:
-        cur = conn.execute(
-            """INSERT INTO watches(platform, target_type, handle_or_url, canonical_key,
-               display_label, mode, status, latest_result, state_since, next_due,
-               interval_sec, trial_eligible, created_at)
-               VALUES(?,?,?,?,?,'scheduled','PENDING','PENDING',?,?,?,?,?)""",
-            (
-                parsed["platform"],
-                parsed["target_type"],
-                parsed["handle_or_url"],
-                parsed["canonical_key"],
-                parsed["display_label"],
-                now_ts,
-                now_ts,
-                interval_sec,
-                int(bool(trial_eligible)),
-                now_ts,
-            ),
+    existing = _watches(db).find_one(
+        {"tenant": tenant, "canonical_key": parsed["canonical_key"]},
+        {"id": 1, "removed": 1},
+    )
+    if existing and existing["removed"] == 0:
+        return existing["id"], False
+    if existing and existing["removed"] == 1:
+        wid = existing["id"]
+        _watches(db).update_one(
+            {"tenant": tenant, "id": wid},
+            {
+                "$set": {
+                    "removed": 0,
+                    "paused": 0,
+                    "expiry_paused": 0,
+                    "status": "PENDING",
+                    "latest_result": "PENDING",
+                    "consecutive_kind": None,
+                    "consecutive_count": 0,
+                    "state_since": now_ts,
+                    "next_due": now_ts,
+                    "interval_sec": interval_sec,
+                    "failures": 0,
+                    "trial_eligible": int(bool(trial_eligible)),
+                }
+            },
         )
-        wid = cur.lastrowid
+        return wid, True
+    wid = _next_id(db, tenant, "watches")
+    _watches(db).insert_one(
+        {
+            "id": wid,
+            "tenant": tenant,
+            "platform": parsed["platform"],
+            "target_type": parsed["target_type"],
+            "handle_or_url": parsed["handle_or_url"],
+            "canonical_key": parsed["canonical_key"],
+            "display_label": parsed["display_label"],
+            "mode": "scheduled",
+            "status": "PENDING",
+            "latest_result": "PENDING",
+            "consecutive_kind": None,
+            "consecutive_count": 0,
+            "state_since": now_ts,
+            "last_attempt": None,
+            "last_success": None,
+            "next_due": now_ts,
+            "interval_sec": interval_sec,
+            "failures": 0,
+            "latency_ms": None,
+            "paused": 0,
+            "expiry_paused": 0,
+            "removed": 0,
+            "trial_eligible": int(bool(trial_eligible)),
+            "meta_json": "{}",
+            "created_at": now_ts,
+        }
+    )
     return wid, True
 
 
-def get_watch(conn, wid):
-    return conn.execute("SELECT * FROM watches WHERE id=?", (int(wid),)).fetchone()
+def get_watch(db, tenant, wid):
+    doc = _watches(db).find_one({"tenant": str(tenant), "id": int(wid)})
+    return _pub(doc)
 
 
-def list_watches(conn, offset=0, limit=10, include_removed=False):
-    clause = "" if include_removed else "WHERE removed=0 "
-    return conn.execute(
-        f"SELECT * FROM watches {clause}ORDER BY id LIMIT ? OFFSET ?", (limit, offset)
-    ).fetchall()
+def list_watches(db, tenant, offset=0, limit=10, include_removed=False):
+    query = {"tenant": str(tenant)}
+    if not include_removed:
+        query["removed"] = 0
+    rows = _watches(db).find(query).sort("id", 1).skip(offset).limit(limit)
+    return [_pub(d) for d in rows]
 
 
-def watch_counts(conn):
-    rows = conn.execute(
-        "SELECT status, count(*) FROM watches WHERE removed=0 GROUP BY status"
-    ).fetchall()
-    by_status = {r[0]: r[1] for r in rows}
-    events = dict(
-        conn.execute(
-            "SELECT event_type, count(*) FROM watch_events WHERE event_type IN ('REMOVED','RECOVERED') GROUP BY event_type"
-        ).fetchall()
+def list_due_watches(db, tenant, now_ts, limit=20):
+    rows = (
+        _watches(db)
+        .find(
+            {
+                "tenant": str(tenant),
+                "removed": 0,
+                "paused": 0,
+                "expiry_paused": 0,
+                "next_due": {"$lte": now_ts},
+            }
+        )
+        .sort("next_due", 1)
+        .limit(limit)
     )
+    return [_pub(d) for d in rows]
+
+
+def tenants_with_watches(db):
+    return db["watches"].distinct("tenant")
+
+
+def latest_watch_activity(db, tenant):
+    doc = _watches(db).find_one(
+        {"tenant": str(tenant), "removed": 0},
+        {"interval_sec": 1, "latency_ms": 1, "last_attempt": 1},
+        sort=[("last_attempt", -1)],
+    )
+    if not doc:
+        return None
+    return (doc.get("interval_sec"), doc.get("latency_ms"), doc.get("last_attempt"))
+
+
+def list_watch_events(db, tenant, wid, limit=5):
+    rows = (
+        _events(db)
+        .find({"tenant": str(tenant), "watch_id": int(wid)})
+        .sort("_id", -1)
+        .limit(limit)
+    )
+    return [_pub(d) for d in rows]
+
+
+def get_watch_by_key(db, tenant, canonical_key):
+    """Active watch for a canonical key, or None (duplicate detection on add)."""
+    doc = _watches(db).find_one(
+        {"tenant": str(tenant), "canonical_key": canonical_key, "removed": 0},
+        {"id": 1},
+    )
+    return _pub(doc)
+
+
+def recent_watch_alerts(db, tenant, limit=6):
+    """Recent REMOVED/RECOVERED/BASELINE events as (label, event_type, occurred_at)."""
+    rows = (
+        _events(db)
+        .find(
+            {
+                "tenant": str(tenant),
+                "event_type": {"$in": ["REMOVED", "RECOVERED", "BASELINE"]},
+            },
+            {"event_type": 1, "occurred_at": 1, "watch_id": 1},
+        )
+        .sort("_id", -1)
+        .limit(limit)
+    )
+    labels = {
+        d["id"]: d.get("display_label")
+        for d in _watches(db).find(
+            {"tenant": str(tenant)}, {"id": 1, "display_label": 1}
+        )
+    }
+    return [
+        (labels.get(d["watch_id"]), d["event_type"], d["occurred_at"]) for d in rows
+    ]
+
+
+def watch_counts(db, tenant):
+    tenant = str(tenant)
+    by_status = {}
+    for doc in _watches(db).aggregate(
+        [
+            {"$match": {"tenant": tenant, "removed": 0}},
+            {"$group": {"_id": "$status", "n": {"$sum": 1}}},
+        ]
+    ):
+        by_status[doc["_id"]] = doc["n"]
+    events = {}
+    for doc in _events(db).aggregate(
+        [
+            {
+                "$match": {
+                    "tenant": tenant,
+                    "event_type": {"$in": ["REMOVED", "RECOVERED"]},
+                }
+            },
+            {"$group": {"_id": "$event_type", "n": {"$sum": 1}}},
+        ]
+    ):
+        events[doc["_id"]] = doc["n"]
     return {
         "total": sum(by_status.values()),
         "live": by_status.get("ACTIVE", 0),
@@ -328,13 +445,12 @@ def watch_counts(conn):
     }
 
 
-def record_check_result(conn, wid, outcome, at_ts, latency_ms=None):
+def record_check_result(db, tenant, wid, outcome, at_ts, latency_ms=None):
     """Apply provider outcome to watch state machine. Returns confirmed transition event dict or None."""
-    row = conn.execute("SELECT * FROM watches WHERE id=?", (wid,)).fetchone()
-    if not row:
+    tenant = str(tenant)
+    w = get_watch(db, tenant, wid)
+    if not w:
         return None
-    cols = [d[0] for d in conn.execute("SELECT * FROM watches LIMIT 0").description]
-    w = dict(zip(cols, row))
     if w["removed"]:
         return None
 
@@ -343,72 +459,81 @@ def record_check_result(conn, wid, outcome, at_ts, latency_ms=None):
     interval = max(30, int(w["interval_sec"] or 3600))
     meta = {}
     try:
-        meta = json.loads(w["meta_json"] or "{}")
+        meta = json.loads(w.get("meta_json") or "{}")
     except ValueError:
         meta = {}
     if outcome.reason:
         meta["last_reason"] = outcome.reason[:240]
     if outcome.evidence:
         meta["last_evidence"] = outcome.evidence[:240]
+    meta_json = json.dumps(meta)
+    coll = _watches(db)
+    match = {"tenant": tenant, "id": int(wid)}
 
     # Non-reliable or unsupported observations preserve last confirmed state and break streaks.
     if state in ("UNKNOWN", "UNSUPPORTED"):
         failures = min(w["failures"] + 1, 7)
         backoff = min(86400, max(interval, 60 * (2 ** failures) if interval < 900 else 900 * (2 ** failures)))
         next_due = at_ts + backoff
-        with conn:
-            conn.execute(
-                """UPDATE watches SET latest_result=?, consecutive_kind=NULL, consecutive_count=0,
-                   last_attempt=?, next_due=?, failures=?, latency_ms=?, meta_json=? WHERE id=?""",
-                (state, at_ts, next_due, failures, latency_ms, json.dumps(meta), wid),
-            )
-            if prev_confirmed == "PENDING" and state == "UNSUPPORTED":
-                conn.execute("UPDATE watches SET status='UNSUPPORTED' WHERE id=?", (wid,))
+        update = {
+            "latest_result": state,
+            "consecutive_kind": None,
+            "consecutive_count": 0,
+            "last_attempt": at_ts,
+            "next_due": next_due,
+            "failures": failures,
+            "latency_ms": latency_ms,
+            "meta_json": meta_json,
+        }
+        if prev_confirmed == "PENDING" and state == "UNSUPPORTED":
+            update["status"] = "UNSUPPORTED"
+        coll.update_one(match, {"$set": update})
         return None
 
     # Baseline observation: establish initial confirmed state with NO change alert.
     if prev_confirmed in ("PENDING", "UNSUPPORTED"):
-        with conn:
-            conn.execute(
-                """UPDATE watches SET status=?, latest_result=?, consecutive_kind=NULL,
-                   consecutive_count=0, state_since=?, last_attempt=?, last_success=?,
-                   next_due=?, failures=0, latency_ms=?, meta_json=? WHERE id=?""",
-                (
-                    state,
-                    state,
-                    at_ts,
-                    at_ts,
-                    at_ts,
-                    at_ts + interval,
-                    latency_ms,
-                    json.dumps(meta),
-                    wid,
-                ),
-            )
-            conn.execute(
-                """INSERT INTO watch_events(watch_id, event_type, from_state, to_state,
-                   duration_sec, occurred_at, summary, source) VALUES(?,?,?,?,0,?,?,?)""",
-                (
-                    wid,
-                    "BASELINE",
-                    prev_confirmed,
-                    state,
-                    at_ts,
-                    f"Baseline {state}: {outcome.reason or 'checked'}",
-                    w["handle_or_url"],
-                ),
-            )
+        coll.update_one(
+            match,
+            {
+                "$set": {
+                    "status": state,
+                    "latest_result": state,
+                    "consecutive_kind": None,
+                    "consecutive_count": 0,
+                    "state_since": at_ts,
+                    "last_attempt": at_ts,
+                    "last_success": at_ts,
+                    "next_due": at_ts + interval,
+                    "failures": 0,
+                    "latency_ms": latency_ms,
+                    "meta_json": meta_json,
+                }
+            },
+        )
+        _insert_event(
+            db, tenant, wid, "BASELINE", prev_confirmed, state, 0, at_ts,
+            f"Baseline {state}: {outcome.reason or 'checked'}", w["handle_or_url"],
+        )
         return None
 
     # Same as last confirmed state -> reset streak & failures, no transition.
     if state == prev_confirmed:
-        with conn:
-            conn.execute(
-                """UPDATE watches SET latest_result=?, consecutive_kind=NULL, consecutive_count=0,
-                   last_attempt=?, last_success=?, next_due=?, failures=0, latency_ms=?, meta_json=?
-                   WHERE id=?""",
-                (state, at_ts, at_ts, at_ts + interval, latency_ms, json.dumps(meta), wid),
-            )
+        coll.update_one(
+            match,
+            {
+                "$set": {
+                    "latest_result": state,
+                    "consecutive_kind": None,
+                    "consecutive_count": 0,
+                    "last_attempt": at_ts,
+                    "last_success": at_ts,
+                    "next_due": at_ts + interval,
+                    "failures": 0,
+                    "latency_ms": latency_ms,
+                    "meta_json": meta_json,
+                }
+            },
+        )
         return None
 
     # Different from last confirmed state -> require 2 consecutive observations unless definitive.
@@ -416,32 +541,50 @@ def record_check_result(conn, wid, outcome, at_ts, latency_ms=None):
     streak = (w["consecutive_count"] + 1) if w["consecutive_kind"] == state else 1
     if streak < needed:
         # Check again on next interval (or prompt retry) to confirm transition.
-        with conn:
-            conn.execute(
-                """UPDATE watches SET latest_result=?, consecutive_kind=?, consecutive_count=?,
-                   last_attempt=?, last_success=?, next_due=?, failures=0, latency_ms=?, meta_json=?
-                   WHERE id=?""",
-                (state, state, streak, at_ts, at_ts, at_ts + interval, latency_ms, json.dumps(meta), wid),
-            )
+        coll.update_one(
+            match,
+            {
+                "$set": {
+                    "latest_result": state,
+                    "consecutive_kind": state,
+                    "consecutive_count": streak,
+                    "last_attempt": at_ts,
+                    "last_success": at_ts,
+                    "next_due": at_ts + interval,
+                    "failures": 0,
+                    "latency_ms": latency_ms,
+                    "meta_json": meta_json,
+                }
+            },
+        )
         return None
 
     # Transition confirmed!
     duration_sec = max(0, at_ts - int(w["state_since"] or at_ts))
     event_type = "REMOVED" if state == "UNAVAILABLE" else "RECOVERED"
     summary = f"{event_type}: {prev_confirmed} → {state} ({outcome.reason or 'confirmed'})"
-    with conn:
-        conn.execute(
-            """UPDATE watches SET status=?, latest_result=?, consecutive_kind=NULL,
-               consecutive_count=0, state_since=?, last_attempt=?, last_success=?,
-               next_due=?, failures=0, latency_ms=?, meta_json=? WHERE id=?""",
-            (state, state, at_ts, at_ts, at_ts, at_ts + interval, latency_ms, json.dumps(meta), wid),
-        )
-        cur = conn.execute(
-            """INSERT INTO watch_events(watch_id, event_type, from_state, to_state,
-               duration_sec, occurred_at, summary, source) VALUES(?,?,?,?,?,?,?,?)""",
-            (wid, event_type, prev_confirmed, state, duration_sec, at_ts, summary, w["handle_or_url"]),
-        )
-        event_id = cur.lastrowid
+    coll.update_one(
+        match,
+        {
+            "$set": {
+                "status": state,
+                "latest_result": state,
+                "consecutive_kind": None,
+                "consecutive_count": 0,
+                "state_since": at_ts,
+                "last_attempt": at_ts,
+                "last_success": at_ts,
+                "next_due": at_ts + interval,
+                "failures": 0,
+                "latency_ms": latency_ms,
+                "meta_json": meta_json,
+            }
+        },
+    )
+    event_id = _insert_event(
+        db, tenant, wid, event_type, prev_confirmed, state, duration_sec, at_ts,
+        summary, w["handle_or_url"],
+    )
     return {
         "event_id": event_id,
         "watch_id": wid,
@@ -457,79 +600,84 @@ def record_check_result(conn, wid, outcome, at_ts, latency_ms=None):
     }
 
 
-def toggle_pause_watch(conn, wid, at_ts=None):
+def toggle_pause_watch(db, tenant, wid, at_ts=None):
     at_ts = int(time.time()) if at_ts is None else int(at_ts)
-    row = conn.execute("SELECT paused, removed, handle_or_url, status FROM watches WHERE id=?", (wid,)).fetchone()
-    if not row or row[1]:
+    tenant = str(tenant)
+    w = get_watch(db, tenant, wid)
+    if not w or w["removed"]:
         raise ValueError("Watch not found.")
-    new_paused = 0 if row[0] else 1
-    with conn:
-        conn.execute("UPDATE watches SET paused=? WHERE id=?", (new_paused, wid))
-        conn.execute(
-            """INSERT INTO watch_events(watch_id, event_type, from_state, to_state,
-               duration_sec, occurred_at, summary, source) VALUES(?,?,?,?,0,?,?,?)""",
-            (
-                wid,
-                "PAUSED" if new_paused else "RESUMED",
-                row[3],
-                row[3],
-                at_ts,
-                "Paused by user" if new_paused else "Resumed by user",
-                row[2],
-            ),
-        )
+    new_paused = 0 if w["paused"] else 1
+    _watches(db).update_one(
+        {"tenant": tenant, "id": int(wid)}, {"$set": {"paused": new_paused}}
+    )
+    _insert_event(
+        db, tenant, wid,
+        "PAUSED" if new_paused else "RESUMED",
+        w["status"], w["status"], 0, at_ts,
+        "Paused by user" if new_paused else "Resumed by user",
+        w["handle_or_url"],
+    )
     return bool(new_paused)
 
 
-def remove_watch(conn, wid, at_ts=None):
+def remove_watch(db, tenant, wid, at_ts=None):
     at_ts = int(time.time()) if at_ts is None else int(at_ts)
-    row = conn.execute("SELECT removed, status, handle_or_url FROM watches WHERE id=?", (wid,)).fetchone()
-    if not row or row[0]:
+    tenant = str(tenant)
+    w = get_watch(db, tenant, wid)
+    if not w or w["removed"]:
         return False
-    with conn:
-        conn.execute("UPDATE watches SET removed=1 WHERE id=?", (wid,))
-        conn.execute(
-            """INSERT INTO watch_events(watch_id, event_type, from_state, to_state,
-               duration_sec, occurred_at, summary, source) VALUES(?,?,?,?,0,?,?,?)""",
-            (wid, "REMOVED_WATCH", row[1], "STOPPED", at_ts, "Removed from active watchlist", row[2]),
-        )
+    _watches(db).update_one(
+        {"tenant": tenant, "id": int(wid)}, {"$set": {"removed": 1}}
+    )
+    _insert_event(
+        db, tenant, wid, "REMOVED_WATCH", w["status"], "STOPPED", 0, at_ts,
+        "Removed from active watchlist", w["handle_or_url"],
+    )
     return True
 
 
-def reconcile_expiry(conn, max_watches, unlimited, allowed_platforms, at_ts=None):
+def reconcile_expiry(db, tenant, max_watches, unlimited, allowed_platforms, at_ts=None):
     """Pause ineligible watches on expiry and restore expiry-paused watches on renewal without overriding manual pause."""
     at_ts = int(time.time()) if at_ts is None else int(at_ts)
-    rows = conn.execute(
-        "SELECT id, platform, status, paused, expiry_paused, handle_or_url FROM watches WHERE removed=0 ORDER BY id"
-    ).fetchall()
+    tenant = str(tenant)
+    rows = list(
+        _watches(db)
+        .find(
+            {"tenant": tenant, "removed": 0},
+            {"id": 1, "platform": 1, "status": 1, "paused": 1, "expiry_paused": 1, "handle_or_url": 1},
+        )
+        .sort("id", 1)
+    )
     active_used = 0
-    for wid, platform, status, paused, expiry_paused, source in rows:
-        platform_ok = allowed_platforms is None or platform in allowed_platforms
+    for row in rows:
+        wid = row["id"]
+        platform_ok = allowed_platforms is None or row["platform"] in allowed_platforms
         under_limit = unlimited or (max_watches > 0 and active_used < max_watches)
         eligible = platform_ok and under_limit
         if eligible:
             active_used += 1
-            if expiry_paused:
-                with conn:
-                    conn.execute("UPDATE watches SET expiry_paused=0 WHERE id=?", (wid,))
-                    conn.execute(
-                        """INSERT INTO watch_events(watch_id, event_type, from_state, to_state,
-                           duration_sec, occurred_at, summary, source) VALUES(?,?,?,?,0,?,?,?)""",
-                        (wid, "RENEWAL_RESUME", status, status, at_ts, "Resumed on renewal", source),
-                    )
+            if row["expiry_paused"]:
+                _watches(db).update_one(
+                    {"tenant": tenant, "id": wid}, {"$set": {"expiry_paused": 0}}
+                )
+                _insert_event(
+                    db, tenant, wid, "RENEWAL_RESUME", row["status"], row["status"], 0, at_ts,
+                    "Resumed on renewal", row["handle_or_url"],
+                )
         else:
-            if not expiry_paused:
-                with conn:
-                    conn.execute("UPDATE watches SET expiry_paused=1 WHERE id=?", (wid,))
-                    conn.execute(
-                        """INSERT INTO watch_events(watch_id, event_type, from_state, to_state,
-                           duration_sec, occurred_at, summary, source) VALUES(?,?,?,?,0,?,?,?)""",
-                        (wid, "EXPIRED_PAUSE", status, status, at_ts, "Paused due to expired/ineligible plan", source),
-                    )
+            if not row["expiry_paused"]:
+                _watches(db).update_one(
+                    {"tenant": tenant, "id": wid}, {"$set": {"expiry_paused": 1}}
+                )
+                _insert_event(
+                    db, tenant, wid, "EXPIRED_PAUSE", row["status"], row["status"], 0, at_ts,
+                    "Paused due to expired/ineligible plan", row["handle_or_url"],
+                )
 
 
-def resolve_remove_candidates(conn, query):
+def resolve_remove_candidates(db, tenant, query):
     """Resolve /remove <ID or handle> explicitly, flagging numeric handle vs ID ambiguity."""
+    tenant = str(tenant)
     q = (query or "").strip()
     if not q:
         return {"watches": [], "manuals": [], "ambiguous": False}
@@ -537,20 +685,24 @@ def resolve_remove_candidates(conn, query):
     watches = []
     manuals = []
     if clean.isdigit():
-        w = conn.execute(
-            "SELECT id, display_label, platform FROM watches WHERE id=? AND removed=0", (int(clean),)
-        ).fetchone()
-        if w:
+        w = get_watch(db, tenant, int(clean))
+        if w and w["removed"] == 0:
             watches.append(w)
-    # Also search handle matches in watches & manual monitors
-    for w in conn.execute(
-        "SELECT id, display_label, platform FROM watches WHERE removed=0 AND lower(display_label) IN (?,?)",
-        (clean, "@" + clean),
-    ).fetchall():
-        if w not in watches:
-            watches.append(w)
-    m = conn.execute("SELECT username, status FROM monitors WHERE username=?", (clean,)).fetchone()
-    if m:
-        manuals.append(m)
+    for doc in _watches(db).find(
+        {
+            "tenant": tenant,
+            "removed": 0,
+            "display_label": {"$in": [clean, "@" + clean]},
+        },
+        {"id": 1, "display_label": 1, "platform": 1},
+    ):
+        entry = _pub(doc)
+        if entry not in watches:
+            watches.append(entry)
+    manual = db["monitors"].find_one(
+        {"tenant": tenant, "username": clean}, {"username": 1, "status": 1}
+    )
+    if manual:
+        manuals.append({"username": manual["username"], "status": manual["status"]})
     ambiguous = (len(watches) + len(manuals)) > 1
     return {"watches": watches, "manuals": manuals, "ambiguous": ambiguous}
