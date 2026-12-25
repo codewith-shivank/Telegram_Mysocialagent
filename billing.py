@@ -1,4 +1,9 @@
-"""Verified fixed-term purchases. No redirects or third-party checkout in the bot."""
+"""Verified fixed-term purchases on MongoDB. No redirects or third-party checkout in the bot.
+
+Idempotency is enforced by unique indexes (order ref/external/paid charge,
+grant source, referral order) and single-document atomic claims — no
+multi-document transactions are assumed.
+"""
 
 import hashlib
 import hmac
@@ -35,10 +40,18 @@ def price(amount, currency):
     return f"{amount} Stars"
 
 
+def _pub(doc):
+    if doc is None:
+        return None
+    out = dict(doc)
+    out.pop("_id", None)
+    return out
+
+
 class Billing:
     def __init__(self, l):
         self.l = l
-        self.sql = l.sql
+        self.db = l.db
         self.mode = os.getenv("PAYMENTS_MODE", "off")
         self.key = os.getenv("RAZORPAY_KEY_ID", "")
         self.secret = os.getenv("RAZORPAY_KEY_SECRET", "")
@@ -56,36 +69,33 @@ class Billing:
         ):
             raise ValueError("Live approvals missing")
         if self.mode == "test" and (
-            enabled("PUBLIC_LAUNCH_APPROVED") or self.l.folder.name != "sandbox"
+            enabled("PUBLIC_LAUNCH_APPROVED") or "sandbox" not in self.l.db_name
         ):
-            raise ValueError("Test mode requires an isolated sandbox directory and private access")
-        self.l.db.executescript("""
-        CREATE TABLE IF NOT EXISTS orders(
-            ref TEXT PRIMARY KEY, uid INTEGER REFERENCES members, tier TEXT, days INTEGER,
-            amount INTEGER, currency TEXT, created INTEGER, external TEXT UNIQUE,
-            paid TEXT UNIQUE, status TEXT, mode TEXT);
-        CREATE INDEX IF NOT EXISTS receipts ON orders(uid,created);
-        CREATE TABLE IF NOT EXISTS razorpay_checks(
-            ref TEXT PRIMARY KEY REFERENCES orders, pid TEXT UNIQUE NOT NULL,
-            capture_sent INTEGER NOT NULL DEFAULT 0, refund_id TEXT UNIQUE,
-            next_check INTEGER, attempts INTEGER NOT NULL DEFAULT 0);
-        CREATE INDEX IF NOT EXISTS checks_due ON razorpay_checks(next_check);
-        CREATE TABLE IF NOT EXISTS web_login(digest TEXT PRIMARY KEY,uid INTEGER,expires INTEGER,kind TEXT);
-        CREATE TABLE IF NOT EXISTS crypto_invoices(
-            ref TEXT PRIMARY KEY REFERENCES orders,
-            expires_at INTEGER NOT NULL,
-            tx_hash TEXT UNIQUE,
-            network TEXT NOT NULL DEFAULT 'SIM_USDC');
-        """)
-        l.sql("CREATE TABLE IF NOT EXISTS environment(mode TEXT PRIMARY KEY)")
-        sandbox = l.sql("SELECT 1 FROM environment WHERE mode='test'").fetchone()
-        if sandbox and self.mode != "test":
+            raise ValueError("Test mode requires an isolated sandbox database and private access")
+        self.orders_c = self.db["orders"]
+        self.checks_c = self.db["razorpay_checks"]
+        self.web_login_c = self.db["web_login"]
+        self.crypto_c = self.db["crypto_invoices"]
+        self.environment_c = self.db["environment"]
+        self.orders_c.create_index("ref", unique=True)
+        self.orders_c.create_index("external", unique=True, sparse=True)
+        self.orders_c.create_index("paid", unique=True, sparse=True)
+        self.orders_c.create_index([("uid", 1), ("_id", -1)])
+        self.checks_c.create_index("pid", unique=True, sparse=True)
+        self.checks_c.create_index("refund_id", unique=True, sparse=True)
+        self.checks_c.create_index("next_check")
+        self.crypto_c.create_index("tx_hash", unique=True, sparse=True)
+        environment = self.environment_c.find_one({"_id": "singleton"})
+        if environment and environment.get("mode") == "test" and self.mode != "test":
             raise ValueError("Sandbox data cannot be reused outside the test environment")
         if self.mode != "off":
-            with l.atomic():
-                if l.sql("SELECT 1 FROM environment WHERE mode<>?", (self.mode,)).fetchone():
-                    raise ValueError("Cannot reuse a test payment database in live mode")
-                l.sql("INSERT OR IGNORE INTO environment VALUES(?)", (self.mode,))
+            if environment and environment.get("mode") not in (None, self.mode):
+                raise ValueError("Cannot reuse a test payment database in live mode")
+            self.environment_c.update_one(
+                {"_id": "singleton"},
+                {"$setOnInsert": {"_id": "singleton", "mode": self.mode}},
+                upsert=True,
+            )
             self.stars = enabled("STARS_ENABLED")
             self.razor = enabled("RAZORPAY_ENABLED")
             self.crypto = enabled("CRYPTO_ENABLED")
@@ -96,36 +106,35 @@ class Billing:
 
     def token(self, uid, kind):
         key = secrets.token_urlsafe(24)
-        self.sql("DELETE FROM web_login WHERE expires<=? OR (uid=? AND kind=?)", (now(), uid, kind))
-        self.sql(
-            "INSERT INTO web_login VALUES(?,?,?,?)",
-            (
-                hashlib.sha256(key.encode()).hexdigest(),
-                uid,
-                now() + (120 if kind == "code" else 1800),
-                kind,
-            ),
+        self.web_login_c.delete_many(
+            {"$or": [{"expires": {"$lte": now()}}, {"uid": int(uid), "kind": kind}]}
+        )
+        self.web_login_c.insert_one(
+            {
+                "_id": hashlib.sha256(key.encode()).hexdigest(),
+                "uid": int(uid),
+                "expires": now() + (120 if kind == "code" else 1800),
+                "kind": kind,
+            }
         )
         return key
 
     def authenticate(self, key, kind):
         digest = hashlib.sha256(key.encode()).hexdigest()
-        query = "DELETE FROM web_login" if kind == "code" else "SELECT uid FROM web_login"
-        row = self.sql(
-            query
-            + " WHERE digest=? AND kind=? AND expires>?"
-            + (" RETURNING uid" if kind == "code" else ""),
-            (digest, kind, now()),
-        ).fetchone()
-        if not row or self.l.member(row[0])["blocked"]:
+        query = {"_id": digest, "kind": kind, "expires": {"$gt": now()}}
+        if kind == "code":
+            row = self.web_login_c.find_one_and_delete(query)
+        else:
+            row = self.web_login_c.find_one(query)
+        if not row or self.l.member(row["uid"])["blocked"]:
             raise Denied("Sign in again.")
-        return row[0]
+        return row["uid"]
 
     def order(self, ref):
-        row = self.sql("SELECT * FROM orders WHERE ref=? AND mode=?", (ref, self.mode)).fetchone()
+        row = self.orders_c.find_one({"ref": ref, "mode": self.mode})
         if not row:
             raise Denied("Unknown order.")
-        return row
+        return _pub(row)
 
     def create(self, uid, tier, days, currency):
         if tier not in TIERS[1:] or days not in (30, 365) or self.l.member(uid)["blocked"]:
@@ -134,56 +143,84 @@ class Billing:
             raise Denied("Payments disabled.")
         amount = self.l.plan(tier)[currency.lower() + str(days)] * (100 if currency == "INR" else 1)
         ref = secrets.token_hex(12)
-        with self.l.atomic():
-            if self.sql(
-                """SELECT 1 FROM orders WHERE uid=? AND
-                ((status IN ('pending','approving') AND created>?) OR
-                 (status='paid' AND created>?))""",
-                (uid, now() - 900, now() - 60),
-            ).fetchone():
-                raise Denied("An order already exists. Check receipts or retry in 15 minutes.")
-            self.sql(
-                "INSERT INTO orders VALUES(?,?,?,?,?,?,?,NULL,NULL,'pending',?)",
-                (ref, uid, tier, days, amount, currency, now(), self.mode),
-            )
+        if self.orders_c.find_one(
+            {
+                "uid": int(uid),
+                "$or": [
+                    {"status": {"$in": ("pending", "approving")}, "created": {"$gt": now() - 900}},
+                    {"status": "paid", "created": {"$gt": now() - 60}},
+                ],
+            },
+            {"_id": 1},
+        ):
+            raise Denied("An order already exists. Check receipts or retry in 15 minutes.")
+        self.orders_c.insert_one(
+            {
+                "ref": ref,
+                "uid": int(uid),
+                "tier": tier,
+                "days": days,
+                "amount": amount,
+                "currency": currency,
+                "created": now(),
+                "status": "pending",
+                "mode": self.mode,
+            }
+        )
         return self.order(ref)
 
     def settle(self, ref, pid):
         if not pid:
             raise Denied("Missing charge.")
-        with self.l.atomic():
-            row = self.order(ref)
-            if row["paid"] == pid:
-                return row["status"]
-            if row["paid"] or self.sql("SELECT 1 FROM orders WHERE paid=?", (pid,)).fetchone():
-                raise Denied("Conflicting charge.")
-            if self.l.member(row["uid"])["blocked"]:
-                self.sql("UPDATE orders SET paid=?,status='review' WHERE ref=?", (pid, ref))
-                self.l.event("restricted_payment_review", row["uid"])
-                return "review"
-            self.sql("UPDATE orders SET paid=?,status='paid' WHERE ref=?", (pid, ref))
-            start, stop = self.l.grant(row["uid"], row["tier"], row["days"], "order:" + ref)
-            self.l.credit_referral(row["uid"], ref, row["amount"], row["currency"])
-            self.l.enqueue(
-                row["uid"],
-                f"Receipt {ref}\n{row['tier']} · {price(row['amount'], row['currency'])}\n{date(start)} → {date(stop)}\nNo auto-renewal. /paysupport",
-                tag="receipt:" + ref,
-            )
-            return "paid"
+        row = self.order(ref)
+        if row.get("paid") == pid:
+            return row["status"]
+        if row.get("paid") or self.orders_c.find_one({"paid": pid}, {"_id": 1}):
+            raise Denied("Conflicting charge.")
+        blocked = self.l.member(row["uid"])["blocked"]
+        new_status = "review" if blocked else "paid"
+        claimed = self.orders_c.find_one_and_update(
+            {"ref": ref, "paid": {"$exists": False}},
+            {"$set": {"paid": pid, "status": new_status}},
+        )
+        if not claimed:
+            current = self.order(ref)
+            if current.get("paid") == pid:
+                return current["status"]
+            raise Denied("Conflicting charge.")
+        if blocked:
+            self.l.event("restricted_payment_review", row["uid"])
+            return "review"
+        start, stop = self.l.grant(row["uid"], row["tier"], row["days"], "order:" + ref)
+        self.l.credit_referral(row["uid"], ref, row["amount"], row["currency"])
+        self.l.enqueue(
+            row["uid"],
+            f"Receipt {ref}\n{row['tier']} · {price(row['amount'], row['currency'])}\n{date(start)} → {date(stop)}\nNo auto-renewal. /paysupport",
+            tag="receipt:" + ref,
+        )
+        return "paid"
 
     def reverse(self, ref, pid):
-        with self.l.atomic():
-            row = self.order(ref)
-            if not pid or row["paid"] not in (None, pid):
-                raise Denied("Mismatched refund.")
-            if row["status"] == "refunded":
-                return
-            self.sql("UPDATE orders SET status='refunded',paid=? WHERE ref=?", (pid, ref))
-            self.sql("UPDATE razorpay_checks SET next_check=NULL WHERE ref=?", (ref,))
-            self.sql("UPDATE grants SET void=1 WHERE source=?", ("order:" + ref,))
-            self.l.reverse_referral(ref)
-            self.sql("UPDATE queue SET done=2 WHERE tag=? AND done=0", ("receipt:" + ref,))
-            self.l.enqueue(row["uid"], f"Refund processed · {ref}", tag="refund:" + ref)
+        row = self.order(ref)
+        if not pid or row.get("paid") not in (None, pid):
+            raise Denied("Mismatched refund.")
+        if row["status"] == "refunded":
+            return
+        claimed = self.orders_c.find_one_and_update(
+            {"ref": ref, "status": {"$ne": "refunded"}},
+            {"$set": {"status": "refunded", "paid": pid}},
+        )
+        if not claimed:
+            return
+        self.checks_c.update_one({"_id": ref}, {"$set": {"next_check": None}})
+        self.l.grants_c.update_many(
+            {"source": "order:" + ref}, {"$set": {"void": 1}}
+        )
+        self.l.reverse_referral(ref)
+        self.l.queue_c.update_one(
+            {"tag": "receipt:" + ref, "done": 0}, {"$set": {"done": 2}}
+        )
+        self.l.enqueue(row["uid"], f"Refund processed · {ref}", tag="refund:" + ref)
 
     async def api(self, path, body=None, headers=None):
         async with httpx.AsyncClient(
@@ -212,9 +249,9 @@ class Billing:
                 or order["receipt"] != ref
             ):
                 raise Denied("Invalid order response.")
-            self.sql("UPDATE orders SET external=? WHERE ref=?", (order["id"], ref))
+            self.orders_c.update_one({"ref": ref}, {"$set": {"external": order["id"]}})
         except Exception:
-            self.sql("UPDATE orders SET status='failed' WHERE ref=?", (ref,))
+            self.orders_c.update_one({"ref": ref}, {"$set": {"status": "failed"}})
             raise
         return dict(
             key=self.key,
@@ -232,7 +269,7 @@ class Billing:
         if (
             not self.razor
             or row["uid"] != uid
-            or not row["external"]
+            or not row.get("external")
             or data["razorpay_order_id"] != row["external"]
         ):
             raise Denied("Order mismatch.")
@@ -241,7 +278,7 @@ class Billing:
 
     async def payment(self, row, pid):
         if (not self.razor or not re.fullmatch(r"pay_[A-Za-z0-9]+", pid)
-                or not row["external"] or row["mode"] != self.mode):
+                or not row.get("external") or row["mode"] != self.mode):
             raise Denied("Unavailable payment.")
         payment = await self.api("payments/" + pid)
         if (
@@ -258,21 +295,36 @@ class Billing:
         payment = await self.payment(row, pid)
         ref = row["ref"]
         if payment["status"] == "authorized" and payment["captured"] is False and payment["amount_refunded"] == 0:
-            with self.l.atomic():
-                current = self.order(ref)
-                if current["paid"] or current["status"] not in ("pending", "failed"):
-                    return current["status"]
-                if self.l.member(row["uid"])["blocked"]:
-                    raise Denied("Restricted account.")
-                self.sql("""INSERT OR IGNORE INTO razorpay_checks(ref,pid,next_check)
-                    VALUES(?,?,?)""", (ref,pid,now()+60))
-                check = self.sql("SELECT * FROM razorpay_checks WHERE ref=?", (ref,)).fetchone()
-                if not check or check["pid"] != pid:
-                    raise Denied("Conflicting authorization.")
-                if not (allow_capture and self.manual_capture and not check["capture_sent"]):
-                    return "pending"
-                # Claim before network I/O. A racing webhook must never issue a second capture.
-                self.sql("UPDATE razorpay_checks SET capture_sent=1 WHERE ref=?", (ref,))
+            current = self.order(ref)
+            if current.get("paid") or current["status"] not in ("pending", "failed"):
+                return current["status"]
+            if self.l.member(row["uid"])["blocked"]:
+                raise Denied("Restricted account.")
+            self.checks_c.update_one(
+                {"_id": ref},
+                {
+                    "$setOnInsert": {
+                        "_id": ref,
+                        "ref": ref,
+                        "pid": pid,
+                        "capture_sent": 0,
+                        "attempts": 0,
+                        "next_check": now() + 60,
+                    }
+                },
+                upsert=True,
+            )
+            check = self.checks_c.find_one({"_id": ref})
+            if not check or check.get("pid") != pid:
+                raise Denied("Conflicting authorization.")
+            if not (allow_capture and self.manual_capture and not check.get("capture_sent")):
+                return "pending"
+            # Claim before network I/O. A racing webhook must never issue a second capture.
+            claimed = self.checks_c.find_one_and_update(
+                {"_id": ref, "capture_sent": 0}, {"$set": {"capture_sent": 1}}
+            )
+            if not claimed:
+                return "pending"
             try:
                 await self.api(f"payments/{pid}/capture", {"amount":row["amount"],"currency":"INR"})
             except httpx.HTTPError:
@@ -283,8 +335,14 @@ class Billing:
             self.reverse(ref, pid)
             return "refunded"
         if payment["status"] == "failed":
-            self.sql("DELETE FROM razorpay_checks WHERE ref=? AND pid=? AND refund_id IS NULL AND NOT EXISTS (SELECT 1 FROM orders WHERE ref=? AND paid IS NOT NULL)",(ref,pid,ref))
-            self.sql("UPDATE orders SET status='failed' WHERE ref=? AND paid IS NULL", (ref,))
+            current = self.order(ref)
+            if not current.get("paid"):
+                check = self.checks_c.find_one({"_id": ref})
+                if check and check.get("pid") == pid and not check.get("refund_id"):
+                    self.checks_c.delete_one({"_id": ref})
+                self.orders_c.update_one(
+                    {"ref": ref, "paid": {"$exists": False}}, {"$set": {"status": "failed"}}
+                )
             return "failed"
         if (
             payment["status"] != "captured"
@@ -294,7 +352,9 @@ class Billing:
             return "pending"
         status = self.settle(ref, pid)
         if status in ("paid","review"):
-            self.sql("UPDATE razorpay_checks SET next_check=NULL WHERE ref=? AND refund_id IS NULL", (ref,))
+            self.checks_c.update_one(
+                {"_id": ref, "refund_id": {"$exists": False}}, {"$set": {"next_check": None}}
+            )
         return status
 
     async def webhook(self, raw, signature):
@@ -304,17 +364,13 @@ class Billing:
         data = json.loads(raw)
         if data["event"] in ("payment.authorized", "payment.captured", "payment.failed", "order.paid"):
             entity = data["payload"]["payment"]["entity"]
-            row = self.sql(
-                "SELECT * FROM orders WHERE external=? AND mode=?", (entity["order_id"], self.mode)
-            ).fetchone()
+            row = self.orders_c.find_one({"external": entity["order_id"], "mode": self.mode})
             if row:
-                await self.reconcile(row, entity["id"], allow_capture=data["event"]=="payment.authorized")
+                await self.reconcile(_pub(row), entity["id"], allow_capture=data["event"]=="payment.authorized")
         elif data["event"] in ("refund.processed", "refund.failed"):
             refund = data["payload"]["refund"]["entity"]
             pid = refund["payment_id"]
-            row = self.sql(
-                "SELECT * FROM orders WHERE paid=? AND currency='INR' AND mode=?", (pid, self.mode)
-            ).fetchone()
+            row = self.orders_c.find_one({"paid": pid, "currency": "INR", "mode": self.mode})
             if (
                 row
                 and data["event"] == "refund.processed"
@@ -323,8 +379,8 @@ class Billing:
             ):
                 self.reverse(row["ref"], pid)
             elif row and data["event"] == "refund.failed":
-                check = self.sql("SELECT refund_id FROM razorpay_checks WHERE ref=?", (row["ref"],)).fetchone()
-                if check and check["refund_id"] and check["refund_id"] == refund.get("id"):
+                check = self.checks_c.find_one({"_id": row["ref"]})
+                if check and check.get("refund_id") and check["refund_id"] == refund.get("id"):
                     await self.refresh_refund(row["ref"])
                 else:
                     self.l.event("refund_review", row["uid"])
@@ -339,9 +395,9 @@ class Billing:
     async def refresh_refund(self, ref):
         """Confirm a full refund against its provider ID. Never initiates a refund."""
         row = self.order(ref)
-        check = self.sql("SELECT * FROM razorpay_checks WHERE ref=?", (ref,)).fetchone()
-        if not (self.razor and row["currency"]=="INR" and check and check["pid"]==row["paid"]
-                and re.fullmatch(r"rfnd_[A-Za-z0-9]+", check["refund_id"] or "")):
+        check = self.checks_c.find_one({"_id": ref})
+        if not (self.razor and row["currency"]=="INR" and check and check.get("pid")==row["paid"]
+                and re.fullmatch(r"rfnd_[A-Za-z0-9]+", check.get("refund_id") or "")):
             raise Denied("No matching refund to check.")
         result = await self.api("refunds/"+check["refund_id"])
         self._validate_refund(row, result)
@@ -350,27 +406,38 @@ class Billing:
         if result["status"]=="processed":
             self.reverse(ref,row["paid"])
         elif result["status"]=="failed":
-            with self.l.atomic():
-                if self.sql("UPDATE orders SET status='refund_failed' WHERE ref=? AND status='refunding'",(ref,)).rowcount:
-                    self.l.event("refund_failed", row["uid"])
-                self.sql("UPDATE razorpay_checks SET next_check=NULL WHERE ref=?", (ref,))
+            claimed = self.orders_c.find_one_and_update(
+                {"ref": ref, "status": "refunding"}, {"$set": {"status": "refund_failed"}}
+            )
+            if claimed:
+                self.l.event("refund_failed", row["uid"])
+            self.checks_c.update_one({"_id": ref}, {"$set": {"next_check": None}})
         return self.order(ref)["status"]
 
     async def follow_up(self):
         """Read-only provider requests for unsettled captures and pending refunds."""
         if not self.razor:
             return
-        rows = self.sql("""SELECT c.* FROM razorpay_checks c JOIN orders o ON o.ref=c.ref
-            WHERE c.next_check<=? AND o.mode=? ORDER BY c.next_check LIMIT 10""", (now(),self.mode)).fetchall()
-        for check in rows:
+        checks = list(
+            self.checks_c.find(
+                {"next_check": {"$lte": now(), "$ne": None}}
+            ).sort("next_check", 1).limit(10)
+        )
+        for check in checks:
             ref = check["ref"]
-            tries = check["attempts"] + 1
+            order_doc = self.orders_c.find_one({"ref": ref, "mode": self.mode}, {"_id": 1})
+            if not order_doc:
+                continue
+            tries = check.get("attempts", 0) + 1
             due = now()+min(3600,60*2**min(tries,6)) if tries<72 else None
-            if not self.sql("UPDATE razorpay_checks SET attempts=?,next_check=? WHERE ref=? AND next_check=?",
-                            (tries,due,ref,check["next_check"])).rowcount:
+            claimed = self.checks_c.find_one_and_update(
+                {"_id": ref, "next_check": check.get("next_check")},
+                {"$set": {"attempts": tries, "next_check": due}},
+            )
+            if not claimed:
                 continue
             try:
-                if check["refund_id"]:
+                if check.get("refund_id"):
                     await self.refresh_refund(ref)
                 else:
                     await self.reconcile(self.order(ref),check["pid"],allow_capture=False)
@@ -396,14 +463,14 @@ class Billing:
             try:
                 uid = query.from_user.id
                 row = self.validate_star(uid, query)
+                claimed = self.orders_c.find_one_and_update(
+                    {"ref": row["ref"], "status": "pending"},
+                    {"$set": {"status": "approving"}},
+                )
                 ok = (
                     not self.l.member(uid)["blocked"]
                     and row["created"] > now() - 900
-                    and self.sql(
-                        "UPDATE orders SET status='approving' WHERE ref=? AND status='pending'",
-                        (row["ref"],),
-                    ).rowcount
-                    == 1
+                    and claimed is not None
                 )
             except Denied:
                 ok = False
@@ -424,6 +491,10 @@ class Billing:
             self.reverse(row["ref"], refund.telegram_payment_charge_id)
         return True
 
+    def orders_for(self, uid, limit=12):
+        rows = self.orders_c.find({"uid": int(uid)}).sort("_id", -1).limit(limit)
+        return [_pub(d) for d in rows]
+
     async def panel(self, uid, action, ctx, show):
         back = [("‹ Plans", "plans")]
         if action == "webcode":
@@ -436,20 +507,24 @@ class Billing:
                 [("Copy sign-in code", "copy:" + key)] + back,
             )
         elif action == "receipts":
-            self.sql(
-                "UPDATE orders SET status='expired' WHERE uid=? AND status='pending' AND currency='XTR' AND created<=?",
-                (uid, now() - 900),
+            self.orders_c.update_many(
+                {
+                    "uid": int(uid),
+                    "status": "pending",
+                    "currency": "XTR",
+                    "created": {"$lte": now() - 900},
+                },
+                {"$set": {"status": "expired"}},
             )
-            rows = self.sql("SELECT * FROM orders WHERE uid=? ORDER BY rowid DESC LIMIT 12", (uid,))
+            rows = self.orders_for(uid)
             lines = [
                 f"{r['ref']} · {r['status']}\n{date(r['created'])} · {r['tier']} {r['days']}d · {price(r['amount'], r['currency'])}"
                 for r in rows
             ]
             keys = [
-                ("Cancel unpaid Stars invoice", "cancelinvoice:" + row[0])
-                for row in self.sql(
-                    "SELECT ref FROM orders WHERE status='pending' AND uid=? AND currency='XTR'",
-                    (uid,),
+                ("Cancel unpaid Stars invoice", "cancelinvoice:" + doc["ref"])
+                for doc in self.orders_c.find(
+                    {"status": "pending", "uid": int(uid), "currency": "XTR"}, {"ref": 1}
                 )
             ]
             await show(
@@ -457,10 +532,16 @@ class Billing:
                 keys + [("Payment support", "ticket")] + back,
             )
         elif action.startswith("cancelinvoice:"):
-            if not self.sql(
-                "UPDATE orders SET status='cancelled' WHERE ref=? AND uid=? AND status='pending' AND currency='XTR'",
-                (action.split(":")[1], uid),
-            ).rowcount:
+            claimed = self.orders_c.find_one_and_update(
+                {
+                    "ref": action.split(":")[1],
+                    "uid": int(uid),
+                    "status": "pending",
+                    "currency": "XTR",
+                },
+                {"$set": {"status": "cancelled"}},
+            )
+            if not claimed:
                 raise Denied("Check current order status in /receipts.")
             await show("Unpaid invoice cancelled.", back)
         elif action == "offers" and self.stars:
@@ -492,12 +573,18 @@ class Billing:
         return True
 
     def report(self):
-        totals = self.sql(
-            "SELECT currency,sum(amount) FROM orders WHERE status='paid' GROUP BY currency"
-        )
+        totals = {}
+        for doc in self.orders_c.find({"status": "paid"}, {"amount": 1, "currency": 1}):
+            totals[doc["currency"]] = totals.get(doc["currency"], 0) + doc["amount"]
+        rows = [
+            _pub(d)
+            for d in self.orders_c.find(
+                {}, {"ref": 1, "uid": 1, "tier": 1, "status": 1, "amount": 1, "currency": 1}
+            ).sort("_id", -1)
+        ]
         return "Payments · " + self.mode + " · " + (
-            " / ".join(price(n, c) for c, n in totals) or "No sales"
-        ), "SELECT ref,uid,tier,status,amount,currency FROM orders ORDER BY rowid DESC"
+            " / ".join(price(n, c) for c, n in totals.items()) or "No sales"
+        ), rows
 
     async def review(self, ref, show):
         row = self.order(ref)
@@ -511,13 +598,13 @@ class Billing:
     async def refund(self, ref, bot):
         row = self.order(ref)
         stars = row["currency"] == "XTR"
-        if (
-            not (self.stars if stars else self.razor)
-            or not self.sql(
-                "UPDATE orders SET status='refunding' WHERE ref=? AND status IN ('paid','review')",
-                (ref,),
-            ).rowcount
-        ):
+        if not (self.stars if stars else self.razor):
+            raise Denied("Refund unavailable.")
+        claimed = self.orders_c.find_one_and_update(
+            {"ref": ref, "status": {"$in": ("paid", "review")}},
+            {"$set": {"status": "refunding"}},
+        )
+        if not claimed:
             raise Denied("Refund unavailable.")
         pid = row["paid"]
         try:
@@ -540,10 +627,20 @@ class Billing:
                     {"X-Refund-Idempotency": str(uuid.uuid5(uuid.NAMESPACE_URL, ref))},
                 )
                 self._validate_refund(row,result)
-                self.sql("""INSERT INTO razorpay_checks(ref,pid,refund_id,next_check) VALUES(?,?,?,?)
-                    ON CONFLICT(ref) DO UPDATE SET refund_id=excluded.refund_id,
-                    pid=excluded.pid, next_check=excluded.next_check, attempts=0""",
-                    (ref,pid,result["id"],now()+60))
+                self.checks_c.update_one(
+                    {"_id": ref},
+                    {
+                        "$set": {
+                            "ref": ref,
+                            "pid": pid,
+                            "refund_id": result["id"],
+                            "next_check": now() + 60,
+                            "attempts": 0,
+                        },
+                        "$setOnInsert": {"_id": ref, "capture_sent": 0},
+                    },
+                    upsert=True,
+                )
                 return await self.refresh_refund(ref)
             return self.order(ref)["status"]
         except Exception:
@@ -559,15 +656,22 @@ class Billing:
         amount = CRYPTO_PRICES[(tier, days)]
         ref = secrets.token_hex(12)
         expires_at = now() + 1800
-        with self.l.atomic():
-            self.sql(
-                "INSERT INTO orders VALUES(?,?,?,?,?,?,?,NULL,NULL,'pending',?)",
-                (ref, uid, tier, days, amount, "USDC", now(), self.mode),
-            )
-            self.sql(
-                "INSERT INTO crypto_invoices(ref, expires_at, tx_hash, network) VALUES(?,?,NULL,'SIM_USDC')",
-                (ref, expires_at),
-            )
+        self.orders_c.insert_one(
+            {
+                "ref": ref,
+                "uid": int(uid),
+                "tier": tier,
+                "days": days,
+                "amount": amount,
+                "currency": "USDC",
+                "created": now(),
+                "status": "pending",
+                "mode": self.mode,
+            }
+        )
+        self.crypto_c.insert_one(
+            {"_id": ref, "ref": ref, "expires_at": expires_at, "network": "SIM_USDC"}
+        )
         return {
             "ref": ref,
             "amount": amount,
@@ -578,11 +682,17 @@ class Billing:
         }
 
     def crypto_expire(self):
-        with self.l.atomic():
-            self.sql(
-                """UPDATE orders SET status='expired' WHERE status='pending' AND currency='USDC'
-                   AND ref IN (SELECT ref FROM crypto_invoices WHERE expires_at<=?)""",
-                (now(),),
+        expired_refs = [
+            d["ref"] for d in self.crypto_c.find({"expires_at": {"$lte": now()}}, {"ref": 1})
+        ]
+        if expired_refs:
+            self.orders_c.update_many(
+                {
+                    "ref": {"$in": expired_refs},
+                    "status": "pending",
+                    "currency": "USDC",
+                },
+                {"$set": {"status": "expired"}},
             )
 
     def crypto_webhook(self, raw, signature):
@@ -592,7 +702,8 @@ class Billing:
         data = json.loads(raw)
         ref = data["ref"]
         row = self.order(ref)
-        inv = self.sql("SELECT * FROM crypto_invoices WHERE ref=?", (ref,)).fetchone()
+        inv_doc = self.crypto_c.find_one({"_id": ref})
+        inv = _pub(inv_doc) if inv_doc else None
         if not inv or row["currency"] != "USDC":
             raise Denied("Unknown crypto invoice.")
         event = data["event"]
@@ -607,7 +718,7 @@ class Billing:
                 or now() > inv["expires_at"]
             ):
                 raise Denied("Crypto payment mismatch or expired.")
-            self.sql("UPDATE crypto_invoices SET tx_hash=? WHERE ref=?", (tx_hash, ref))
+            self.crypto_c.update_one({"_id": ref}, {"$set": {"tx_hash": tx_hash}})
             return self.settle(ref, tx_hash)
         if event == "invoice.refunded":
             if int(data["amount"]) != row["amount"] or data["currency"] != "USDC":

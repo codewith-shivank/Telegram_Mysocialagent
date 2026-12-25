@@ -11,6 +11,7 @@ from telegram import Bot
 
 from evidence_store import Store
 from instagram_monitor import InstagramMonitor
+from mongo_db import database_name, get_client, tenant_database_name
 from settings import load_settings
 
 
@@ -77,14 +78,19 @@ async def check():
             print("WhatsApp phone check unavailable")
             ok = False
     with tempfile.TemporaryDirectory() as d:
-        store = Store(Path(d) / "check.db", Path(d) / "files")
+        # Scratch tenant database, dropped afterwards: the check must not
+        # write probe state into a real workspace.
+        client = get_client()
+        scratch = client[tenant_database_name(database_name(), "sandbox-providercheck")]
+        store = Store(scratch, "main", Path(d) / "files")
         try:
             api = InstagramMonitor.from_env(store)
             result, _ = await api.check()
             print("Instagram", result, api.diagnostic)
             ok &= result == "OK"
         finally:
-            store.conn.close()
+            client.drop_database(scratch.name)
+            client.close()
     return int(not ok)
 
 

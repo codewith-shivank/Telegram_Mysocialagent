@@ -1,15 +1,15 @@
 import hashlib
 import os
-import sqlite3
 import tempfile
 import unittest
-from contextlib import closing
 from datetime import UTC
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, patch
 
 from evidence_store import Store, identity, normalized
+from mongo_db import export_tenant_zip
+from tests.mongo_fixture import drop_database, fresh_database
 from telegram_evidence import Interface, authorized, credentials
 
 VALUES = [
@@ -30,8 +30,8 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         root = Path(self.tmp.name)
-        self.db = root / "cases.db"
-        self.store = Store(self.db, root / "files")
+        self.mongo_client, self.mongo_db = fresh_database()
+        self.store = Store(self.mongo_db, "main", root / "files")
         self.ui = Interface(self.store, 42, UTC)
         self.msg = NS(
             reply_photo=AsyncMock(),
@@ -51,7 +51,7 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
         self.ctx = NS(user_data={}, bot=AsyncMock())
 
     def tearDown(self):
-        self.store.conn.close()
+        drop_database(self.mongo_client, self.mongo_db)
         self.tmp.cleanup()
 
     async def send(self, value, callback=False):
@@ -83,17 +83,13 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
 
         await self.send("/add @example ACTIVE")
         self.assertEqual(
-            self.store.conn.execute(
-                "SELECT status FROM monitors WHERE username='example'"
-            ).fetchone()[0],
+            self.store.monitors_c.find_one({"username": "example"})["status"],
             "ACTIVE",
         )
 
         await self.send("/remove @example")
         self.assertIsNone(
-            self.store.conn.execute(
-                "SELECT username FROM monitors WHERE username='example'"
-            ).fetchone()
+            self.store.monitors_c.find_one({"username": "example"})
         )
 
         await self.send("/logs")
@@ -105,10 +101,9 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
         cid, created = self.store.save(VALUES)
         self.assertTrue(created)
         # Simulate a legacy v1 row whose URL no longer passes validation.
-        self.store.conn.execute(
-            "UPDATE cases SET original=? WHERE id=?", ("http://localhost/old", cid)
+        self.store.cases_c.update_one(
+            {"_id": cid}, {"$set": {"original": "http://localhost/old"}}
         )
-        self.store.conn.commit()
         other = list(VALUES)
         other[0] = "Other case"
         other[2] = "https://youtube.com/watch?v=xyz"
@@ -137,7 +132,7 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
         # handler previously also KeyError'd on draft["platform"] here.)
         await self.send("wconfirm", True)
         self.assertEqual(
-            self.store.conn.execute("SELECT count(*) FROM watches").fetchone()[0], 1
+            self.store.db["watches"].count_documents({"tenant": self.store.tenant}), 1
         )
 
     async def test_plain_text_card_navigation_and_escaping(self):
@@ -204,7 +199,7 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
         for value in VALUES:
             await self.send(value or "skip", not value)
         self.assertEqual(
-            self.store.conn.execute("SELECT count(*) FROM cases").fetchone()[0], 0
+            self.store.cases_c.count_documents({"tenant": self.store.tenant}), 0
         )
         await self.send("confirm", True)
         cid = self.ctx.user_data["cid"]
@@ -238,12 +233,14 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.save(values), (cid, False))
         values[0] = "Edited"
         self.store.save(values, cid)
-        other = Store(self.db, self.store.root)
-        try:
-            self.assertEqual(other.fields(cid), values)
-            self.assertEqual(other.conn.execute("PRAGMA user_version").fetchone()[0], 4)
-        finally:
-            other.conn.close()
+        other = Store(self.mongo_db, self.store.tenant, self.store.root)
+        self.assertEqual(other.fields(cid), values)
+        self.assertTrue(
+            any(
+                list(d["key"].keys()) == ["tenant", "original", "copy"]
+                for d in other.cases_c.list_indexes()
+            )
+        )
         self.assertNotEqual(normalized(values[2]), normalized(values[2] + "0"))
 
     def test_invalid_urls_files_and_foreign_database(self):
@@ -263,14 +260,13 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
         ]:
             with self.assertRaises(ValueError):
                 self.store.attach(cid, name, data)
-        other = self.db.with_name("legacy.db")
-        conn = sqlite3.connect(other)
-        conn.execute("CREATE TABLE monitors(id INTEGER)")
-        conn.close()
-        before = other.read_bytes()
+        # A different (foreign) database does not see this tenant's cases.
+        foreign_client, foreign_db = fresh_database()
+        self.addCleanup(drop_database, foreign_client, foreign_db)
+        foreign = Store(foreign_db, "main", self.store.root)
+        self.assertEqual(foreign.cases_c.count_documents({"tenant": "main"}), 0)
         with self.assertRaises(ValueError):
-            Store(other, self.store.root)
-        self.assertEqual(other.read_bytes(), before)
+            foreign.fields(cid)
 
     async def test_rate_limit(self):
         for _ in range(21):
@@ -300,7 +296,7 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
             self.ctx.bot.get_file.assert_not_awaited()
             self.msg.reply_document.assert_not_awaited()
         self.assertEqual(
-            self.store.conn.execute("SELECT count(*) FROM evidence").fetchone()[0], 0
+            self.store.evidence_c.count_documents({"tenant": self.store.tenant}), 0
         )
 
     async def test_stale_confirm_cancel_and_replay(self):
@@ -316,7 +312,7 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
         )
         await self.ui.handle(self.u, self.ctx)
         self.assertEqual(
-            self.store.conn.execute("SELECT count(*) FROM cases").fetchone()[0], 0
+            self.store.cases_c.count_documents({"tenant": self.store.tenant}), 0
         )
         self.ui.recent.clear()
         await self.send("/newcase")
@@ -326,7 +322,7 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
         replay = self.u.callback_query
         await self.ui.handle(self.u, self.ctx)
         self.assertEqual(
-            self.store.conn.execute("SELECT count(*) FROM cases").fetchone()[0], 1
+            self.store.cases_c.count_documents({"tenant": self.store.tenant}), 1
         )
         self.assertEqual(replay.edit_message_text.await_count, 1)
 
@@ -370,66 +366,64 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
         self.ctx.bot.get_file.return_value.download_as_bytearray.return_value = b"hello"
         await self.send("")
         self.assertEqual(
-            self.store.conn.execute("SELECT count(*) FROM evidence").fetchone()[0], 0
+            self.store.evidence_c.count_documents({"tenant": self.store.tenant}), 0
         )
         data = b"\x89PNG\r\n\x1a\n" + bytes(range(256))
         self.store.attach(cid, "original.png", data)
-        self.store.conn.close()
-        self.store = Store(self.db, self.store.root)
-        row = self.store.conn.execute(
-            "SELECT path,bytes,sha256 FROM evidence"
-        ).fetchone()
-        self.assertEqual((self.store.root / cid / row[0]).read_bytes(), data)
-        self.assertEqual(row[1:], (len(data), hashlib.sha256(data).hexdigest()))
+        # Simulate a restart: a fresh Store over the same database/files.
+        self.store = Store(self.mongo_db, self.store.tenant, self.store.root)
+        row = self.store.evidence_c.find_one({"tenant": self.store.tenant})
+        self.assertEqual((self.store.root / cid / row["path"]).read_bytes(), data)
+        self.assertEqual(
+            (row["bytes"], row["sha256"]),
+            (len(data), hashlib.sha256(data).hexdigest()),
+        )
 
     def test_backup_restore_and_failed_attachment_rollback(self):
-        cid, _ = self.store.save(VALUES)
-        self.store.conn.execute(
-            "CREATE TRIGGER reject_evidence BEFORE INSERT ON evidence BEGIN SELECT RAISE(ABORT, 'test'); END"
-        )
-        with self.assertRaises(sqlite3.IntegrityError):
-            self.store.attach(cid, "note.txt", b"evidence")
-        self.assertEqual(list(self.store.root.rglob("*.txt")), [])
-        backup = self.db.with_name("backup.db")
-        with closing(sqlite3.connect(backup)) as target:
-            self.store.conn.backup(target)
-            self.assertEqual(
-                target.execute("PRAGMA integrity_check").fetchone()[0], "ok"
-            )
-        restored = Store(backup, self.store.root)
-        try:
-            self.assertEqual(restored.fields(cid), VALUES)
-        finally:
-            restored.conn.close()
+        import io
+        import zipfile
 
-    def test_version_one_migration_and_manual_observations(self):
-        legacy = self.db.with_name("version1.db")
-        c = sqlite3.connect(legacy)
-        c.executescript("""CREATE TABLE cases(id TEXT PRIMARY KEY, original TEXT, copy TEXT, fields TEXT, created TEXT, UNIQUE(original,copy));
-            CREATE TABLE evidence(id TEXT PRIMARY KEY, cid TEXT REFERENCES cases(id), name TEXT, received TEXT, bytes INTEGER, sha256 TEXT, path TEXT);
-            PRAGMA application_id=1163282756; PRAGMA user_version=1;""")
-        c.close()
-        upgraded = Store(legacy, self.store.root)
-        try:
-            cid, _ = upgraded.save(VALUES)
-            upgraded.set_status(cid, "Ready for review")
-            upgraded.observe("@Example", "UNKNOWN")
-            upgraded.observe("example", "ACTIVE")
-            cases, attachments, monitors = upgraded.dashboard()
-            self.assertEqual(cases, [("Ready for review", 1)])
-            self.assertEqual(attachments, 0)
-            self.assertEqual(monitors[0][0:2], ("example", "ACTIVE"))
-            self.assertEqual(
-                upgraded.conn.execute("SELECT count(*) FROM monitor_events").fetchone()[
-                    0
-                ],
-                2,
+        from pymongo.errors import DuplicateKeyError
+
+        cid, _ = self.store.save(VALUES)
+        # Force the metadata insert to fail after the file is written:
+        # attach must roll back (remove) the orphaned file.
+        with patch.object(
+            type(self.store.evidence_c), "insert_one", side_effect=DuplicateKeyError("test")
+        ):
+            with self.assertRaises(DuplicateKeyError):
+                self.store.attach(cid, "note.txt", b"evidence")
+        self.assertEqual(list(self.store.root.rglob("*.txt")), [])
+        data = export_tenant_zip(self.mongo_db, self.store.tenant)
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            self.assertIsNone(archive.testzip())
+            cases = archive.read("cases.jsonl").decode()
+        self.assertIn(cid, cases)
+        self.assertIn("Test case", cases)
+
+    def test_fresh_store_initialization_and_manual_observations(self):
+        # A brand-new database: Store construction creates indexes and the
+        # workspace behaves (MongoDB equivalent of the old v1-migration test).
+        client, db = fresh_database()
+        self.addCleanup(drop_database, client, db)
+        upgraded = Store(db, "main", self.store.root)
+        cid, _ = upgraded.save(VALUES)
+        upgraded.set_status(cid, "Ready for review")
+        upgraded.observe("@Example", "UNKNOWN")
+        upgraded.observe("example", "ACTIVE")
+        cases, attachments, monitors = upgraded.dashboard()
+        self.assertEqual(cases, [("Ready for review", 1)])
+        self.assertEqual(attachments, 0)
+        self.assertEqual(monitors[0][0:2], ("example", "ACTIVE"))
+        self.assertEqual(
+            upgraded.monitor_events_c.count_documents({"tenant": "main"}), 2
+        )
+        self.assertTrue(
+            any(
+                list(d["key"].keys()) == ["tenant", "original", "copy"]
+                for d in upgraded.cases_c.list_indexes()
             )
-            self.assertEqual(
-                upgraded.conn.execute("PRAGMA integrity_check").fetchone()[0], "ok"
-            )
-        finally:
-            upgraded.conn.close()
+        )
 
     async def test_csv_json_exports_and_manual_ui(self):
         import csv
@@ -459,7 +453,7 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
         await self.send("observe", True)
         await self.send("@sample UNKNOWN")
         self.assertEqual(
-            self.store.conn.execute("SELECT status FROM monitors").fetchone()[0],
+            self.store.monitors_c.find_one({"tenant": self.store.tenant})["status"],
             "UNKNOWN",
         )
 
@@ -539,13 +533,12 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
         await self.send("settings", True)
         await self.send("backupdb", True)
         data = self.msg.reply_document.await_args.args[0]
-        copy = sqlite3.connect(":memory:")
-        try:
-            copy.deserialize(data)
-            self.assertEqual(copy.execute("PRAGMA integrity_check").fetchone()[0], "ok")
-            self.assertEqual(copy.execute("SELECT id FROM cases").fetchone()[0], cid)
-        finally:
-            copy.close()
+        import io
+        import zipfile
+
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            self.assertIsNone(archive.testzip())
+            self.assertIn(cid, archive.read("cases.jsonl").decode())
 
     async def test_remove_manual_account_keeps_history(self):
         self.store.observe("sample", "ACTIVE")
@@ -554,12 +547,10 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
         await self.send("remove_monitor", True)
         await self.send("@sample")
         self.assertEqual(
-            self.store.conn.execute("SELECT count(*) FROM monitors").fetchone()[0], 0
+            self.store.monitors_c.count_documents({"tenant": self.store.tenant}), 0
         )
         self.assertEqual(
-            self.store.conn.execute("SELECT count(*) FROM monitor_events").fetchone()[
-                0
-            ],
+            self.store.monitor_events_c.count_documents({"tenant": self.store.tenant}),
             1,
         )
 
@@ -596,8 +587,7 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
         await self.send("madd", True)
         await self.send("Unfinished label")
         await self.send("/cancel")
-        self.store.conn.close()
-        self.store = Store(self.db, self.store.root)
+        self.store = Store(self.mongo_db, self.store.tenant, self.store.root)
         self.ui = Interface(self.store, 42, UTC)
         self.ctx.user_data = {}
         await self.send("/meta")
@@ -718,34 +708,20 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, "OK")
         self.assertEqual(payload[1], [])
         self.assertEqual((await api.check())[0], "waiting")
-        self.store.conn.execute("UPDATE instagram_check_state SET next_due=NULL")
-        self.store.conn.commit()
+        self.store.ig_set_state(next_due=None)
         result, payload = await api.check()
         self.assertEqual(payload[1], ["Followers: 10 → 12"])
-        self.store.conn.execute("UPDATE instagram_check_state SET next_due=NULL")
-        self.store.conn.commit()
+        self.store.ig_set_state(next_due=None)
         self.assertEqual((await api.check())[0], "UNKNOWN")
         self.assertEqual((await api.check())[0], "waiting")
         self.assertEqual(
-            self.store.conn.execute(
-                "SELECT count(*) FROM instagram_snapshots"
-            ).fetchone()[0],
+            self.store.snapshots_c.count_documents({"tenant": self.store.tenant}),
             2,
         )
-        self.store.conn.close()
-        self.store = Store(self.db, self.store.root)
-        self.assertEqual(
-            self.store.conn.execute(
-                "SELECT last_result FROM instagram_check_state"
-            ).fetchone()[0],
-            "UNKNOWN",
-        )
-        self.assertEqual(
-            self.store.conn.execute(
-                "SELECT followers FROM instagram_snapshots ORDER BY id DESC LIMIT 1"
-            ).fetchone()[0],
-            12,
-        )
+        # Simulate a restart with a fresh Store over the same database.
+        self.store = Store(self.mongo_db, self.store.tenant, self.store.root)
+        self.assertEqual(self.store.ig_state()[2], "UNKNOWN")
+        self.assertEqual(self.store.ig_latest_snapshot()[1], 12)
 
     async def test_facebook_login_pins_instagram_account(self):
         import httpx
@@ -781,7 +757,7 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
             )),
         )
         self.assertEqual((await api.check())[0], "UNKNOWN")
-        self.assertEqual(self.store.conn.execute("SELECT count(*) FROM instagram_snapshots").fetchone()[0], 0)
+        self.assertEqual(self.store.snapshots_c.count_documents({"tenant": self.store.tenant}), 0)
 
     async def test_instagram_disabled_and_unauthorized_controls(self):
         from instagram_monitor import InstagramMonitor
@@ -792,11 +768,7 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
         self.u.effective_user.id = 41
         self.u.effective_chat.id = 41
         await self.send("igcheck", True)
-        self.assertIsNone(
-            self.store.conn.execute(
-                "SELECT last_checked FROM instagram_check_state"
-            ).fetchone()[0]
-        )
+        self.assertIsNone(self.store.ig_state()[3])
         self.msg.reply_text.assert_not_awaited()
 
     async def test_instagram_background_sends_only_real_changes_to_admin(self):
@@ -824,8 +796,7 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
             transport=httpx.MockTransport(lambda request: responses.pop(0)),
         )
         await api.check()
-        self.store.conn.execute("UPDATE instagram_check_state SET next_due=NULL")
-        self.store.conn.commit()
+        self.store.ig_set_state(next_due=None)
         task = asyncio.create_task(api.run(bot, 42))
         try:
             await asyncio.wait_for(received.wait(), 3)
@@ -836,35 +807,28 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bot.send_message.await_args.kwargs["chat_id"], 42)
         self.assertIn("Followers: 1 → 2", bot.send_message.await_args.kwargs["text"])
 
-    def test_v3_migration_preserves_cases_meta_and_manual_history(self):
+    def test_reopen_preserves_cases_meta_and_manual_history(self):
         cid, _ = self.store.save(VALUES)
         meta_id = self.ui.meta.create()
         self.ui.meta.add_field(meta_id, "Exact label", True, 50)
         self.ui.meta.answer(meta_id, 0, "existing")
         self.store.observe("account", "UNKNOWN")
-        self.store.conn.executescript(
-            "DROP TABLE instagram_snapshots; DROP TABLE instagram_check_state; PRAGMA user_version=3;"
-        )
-        self.store.conn.close()
-        self.store = Store(self.db, self.store.root)
+        # Simulate a deployment where related collections did not exist yet:
+        # dropping them and reopening the Store must not disturb other data.
+        self.mongo_db.drop_collection("instagram_snapshots")
+        self.mongo_db.drop_collection("instagram_check_state")
+        self.store = Store(self.mongo_db, self.store.tenant, self.store.root)
         self.assertEqual(self.store.fields(cid), VALUES)
+        self.assertEqual(self.ui.meta.fields(meta_id)[0][4], "existing")
         self.assertEqual(
-            self.store.conn.execute(
-                "SELECT answer FROM meta_fields WHERE cid=?", (meta_id,)
-            ).fetchone()[0],
-            "existing",
-        )
-        self.assertEqual(
-            self.store.conn.execute(
-                "SELECT status FROM monitors WHERE username='account'"
-            ).fetchone()[0],
+            self.store.monitors_c.find_one({"username": "account"})["status"],
             "UNKNOWN",
         )
-        self.assertEqual(
-            self.store.conn.execute("PRAGMA user_version").fetchone()[0], 4
-        )
-        self.assertEqual(
-            self.store.conn.execute("PRAGMA integrity_check").fetchone()[0], "ok"
+        self.assertTrue(
+            any(
+                list(d["key"].keys()) == ["tenant", "original", "copy"]
+                for d in self.store.cases_c.list_indexes()
+            )
         )
 
     async def test_public_users_separate_cases_files_backup_and_owner_features(self):
@@ -884,7 +848,7 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
             self.assertIn("PRIVATE USER", self.msg.reply_photo.await_args.kwargs["caption"])
             new_ui = router.user_interface(43)
             self.assertEqual(
-                new_ui.store.conn.execute("SELECT count(*) FROM cases").fetchone()[0], 0
+                new_ui.store.cases_c.count_documents({"tenant": new_ui.store.tenant}), 0
             )
             self.assertFalse(new_ui.instagram.enabled)
             self.assertFalse(new_ui.allow_meta)
@@ -909,17 +873,15 @@ class Workflow(unittest.IsolatedAsyncioTestCase):
                 data="y|backupdb", answer=AsyncMock(), edit_message_text=AsyncMock()
             )
             await router.handle(self.u, self.ctx)
-            backup = sqlite3.connect(":memory:")
-            try:
-                backup.deserialize(self.msg.reply_document.await_args.args[0])
-                self.assertEqual(
-                    backup.execute("SELECT id FROM cases").fetchone()[0], new_cid
-                )
-                self.assertEqual(
-                    backup.execute("SELECT count(*) FROM meta_fields").fetchone()[0], 0
-                )
-            finally:
-                backup.close()
+            import io
+            import zipfile
+
+            with zipfile.ZipFile(
+                io.BytesIO(self.msg.reply_document.await_args.args[0])
+            ) as archive:
+                self.assertIsNone(archive.testzip())
+                self.assertIn(new_cid, archive.read("cases.jsonl").decode())
+                self.assertEqual(archive.read("meta_fields.jsonl"), b"")
             router.close()
             self.assertEqual(router.user_interface(43).store.fields(new_cid), VALUES)
             self.assertEqual(self.store.fields(admin_cid), VALUES)

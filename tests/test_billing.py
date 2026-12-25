@@ -2,9 +2,7 @@ import hashlib
 import hmac
 import json
 import os
-import tempfile
 import unittest
-from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, patch
 
@@ -13,6 +11,7 @@ import httpx
 from billing import Billing
 from membership import Denied, Ledger
 from portal import create_app
+from tests.mongo_fixture import drop_database, fresh_database
 
 
 class PaymentTests(unittest.IsolatedAsyncioTestCase):
@@ -32,10 +31,9 @@ class PaymentTests(unittest.IsolatedAsyncioTestCase):
         )
         env.start()
         self.addCleanup(env.stop)
-        d = tempfile.TemporaryDirectory()
-        self.addCleanup(d.cleanup)
-        self.l = l = Ledger(Path(d.name) / "sandbox")
-        self.addCleanup(l.db.close)
+        self.mongo_client, self.db = fresh_database()
+        self.addCleanup(drop_database, self.mongo_client, self.db)
+        self.l = l = Ledger(self.db)
         l.register(43)
         l.register(44)
         self.b = b = Billing(l)
@@ -80,7 +78,7 @@ class PaymentTests(unittest.IsolatedAsyncioTestCase):
         await self.b.webhook(self.raw, self.sig)
         await self.b.webhook(self.raw, self.sig)
         self.assertEqual(await self.b.confirmation(43, data), "paid")
-        self.assertEqual(self.l.sql("SELECT count(*) FROM grants").fetchone()[0], 1)
+        self.assertEqual(self.l.grants_c.count_documents({}), 1)
         self.b.reverse(data["ref"], "pay_1")
         await self.b.webhook(self.raw, self.sig)
         self.assertEqual(self.l.access(43)["tier"], "Basic")
@@ -188,7 +186,7 @@ class PaymentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(posts,[{"amount":19900,"currency":"INR"}])
         self.assertEqual(self.l.access(43)["tier"],"Basic")
         self.payment.update(status="captured",captured=True)
-        self.l.sql("UPDATE razorpay_checks SET next_check=0")
+        self.b.checks_c.update_many({}, {"$set": {"next_check": 0}})
         await self.b.follow_up()
         self.assertEqual(self.l.access(43)["tier"],"Pro")
         self.assertEqual(len(posts),1)
@@ -242,7 +240,7 @@ class PaymentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(body,{"amount":19900,"speed":"normal"})
         self.assertTrue(headers["X-Refund-Idempotency"])
         self.result["status"]="processed"
-        self.l.sql("UPDATE razorpay_checks SET next_check=0")
+        self.b.checks_c.update_many({}, {"$set": {"next_check": 0}})
         await self.b.follow_up()
         self.assertEqual(self.b.order(ref)["status"],"refunded")
         self.assertEqual(self.l.access(43)["tier"],"Basic")

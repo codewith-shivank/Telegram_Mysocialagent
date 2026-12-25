@@ -1,15 +1,21 @@
-"""Single-host subscription ledger with versioned migrations, trials, referrals, and delivery logs."""
+"""Subscription ledger on MongoDB: members, grants, referrals, queue, health.
+
+MongoDB is the only active database (see docs/DESIGN.md). Atomicity comes
+from single-document operations, unique indexes, and counters — never from
+multi-document transactions — so the ledger is safe on a standalone server.
+"""
 
 import hashlib
 import json
 import os
 import re
 import secrets
-import sqlite3
 import time
 from contextlib import contextmanager
 from datetime import UTC, datetime
-from pathlib import Path
+
+from pymongo import ReturnDocument
+from pymongo.errors import DuplicateKeyError
 
 from i18n import normalize_lang
 
@@ -23,6 +29,27 @@ DEFAULTS = [
     (100, 500, 1024, 15, 1, 1, 499, 4990, 375, 3750),
 ]
 TRIAL_PLATFORMS = ("instagram", "tiktok", "facebook")
+_TIER_RANK = {"Basic": 0, "Trial": 1, "Pro": 2, "Premium": 3}
+_MEMBER_DEFAULTS = {
+    "blocked": 0,
+    "minutes": 0,
+    "mute": 0,
+    "wa": 0,
+    "news": 0,
+    "checks": 0,
+    "lang": "en",
+    "trial_granted": 0,
+    "trial_bonus_sec": 0,
+    "wa_verified": 0,
+    "wa_number": "",
+    "wa_pending_code": "",
+    "wa_presence_optin": 0,
+    "discord_enabled": 0,
+    "discord_target": "",
+    "alerts_master": 1,
+    "alert_removed": 1,
+    "alert_recovered": 1,
+}
 
 
 def now():
@@ -55,213 +82,150 @@ class Denied(ValueError):
     """Safe to show to the user."""
 
 
-class Ledger:
-    def __init__(self, folder):
-        self.folder = Path(folder)
-        self.folder.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(self.folder / "members.db", isolation_level=None, timeout=5)
-        self.db.row_factory = sqlite3.Row
-        self.sql = self.db.execute
-        self.db.executescript("""
-        PRAGMA journal_mode=WAL;
-        PRAGMA foreign_keys=ON;
-        CREATE TABLE IF NOT EXISTS plans(
-            tier TEXT PRIMARY KEY, targets INTEGER, cases INTEGER, mib INTEGER,
-            minutes INTEGER, priority INTEGER, whatsapp INTEGER,
-            inr30 INTEGER, inr365 INTEGER, xtr30 INTEGER, xtr365 INTEGER);
-        CREATE TABLE IF NOT EXISTS members(
-            uid INTEGER PRIMARY KEY, joined INTEGER, seen INTEGER, invite TEXT UNIQUE,
-            ref INTEGER REFERENCES members, source TEXT, blocked INTEGER DEFAULT 0,
-            minutes INTEGER DEFAULT 0, mute INTEGER DEFAULT 0, wa INTEGER DEFAULT 0,
-            news INTEGER DEFAULT 0, requests INTEGER DEFAULT 0, checks INTEGER DEFAULT 0);
-        CREATE INDEX IF NOT EXISTS referrals ON members(ref);
-        CREATE TABLE IF NOT EXISTS grants(
-            id INTEGER PRIMARY KEY, uid INTEGER REFERENCES members,
-            tier TEXT, start INTEGER, stop INTEGER, source TEXT UNIQUE, void INTEGER DEFAULT 0);
-        CREATE INDEX IF NOT EXISTS current_grants ON grants(uid,stop);
-        CREATE TABLE IF NOT EXISTS coupons(
-            code TEXT PRIMARY KEY, tier TEXT, days INTEGER, remaining INTEGER, expires INTEGER);
-        CREATE TABLE IF NOT EXISTS tickets(
-            id INTEGER PRIMARY KEY, uid INTEGER REFERENCES members, body TEXT, created INTEGER,
-            answer TEXT);
-        CREATE TABLE IF NOT EXISTS queue(
-            id INTEGER PRIMARY KEY, uid INTEGER, body TEXT, kind TEXT, priority INTEGER,
-            due INTEGER, attempts INTEGER DEFAULT 0, tag TEXT UNIQUE, done INTEGER DEFAULT 0);
-        CREATE INDEX IF NOT EXISTS pending ON queue(done, due);
-        CREATE TABLE IF NOT EXISTS events(at INTEGER, category TEXT, uid INTEGER);
-        CREATE TABLE IF NOT EXISTS health(name TEXT PRIMARY KEY, at INTEGER);
-        """)
-        self.db.executemany(
-            "INSERT OR IGNORE INTO plans VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-            [(tier, *v) for tier, v in zip(TIERS, DEFAULTS)],
-        )
-        self._migrate()
+def _pub(doc):
+    """Public copy of a stored document: drop ``_id``, keep natural mirrors."""
+    if doc is None:
+        return None
+    out = dict(doc)
+    out.pop("_id", None)
+    return out
 
-    def _migrate(self):
-        """Versioned, repeatable migrations for members.db preserving all existing rows."""
-        self.sql(
-            """CREATE TABLE IF NOT EXISTS schema_migrations(
-                version INTEGER PRIMARY KEY,
-                name TEXT NOT NULL,
-                applied_at INTEGER NOT NULL
-            )"""
+
+class Ledger:
+    def __init__(self, db):
+        self.db = db
+        self.db_name = db.name
+        self.plans_c = db["plans"]
+        self.members_c = db["members"]
+        self.grants_c = db["grants"]
+        self.coupons_c = db["coupons"]
+        self.tickets_c = db["tickets"]
+        self.queue_c = db["queue"]
+        self.events_c = db["events"]
+        self.health_c = db["health"]
+        self.quotas_c = db["auto_quotas"]
+        self.referrals_c = db["referrals_ledger"]
+        self.adjustments_c = db["referral_adjustments"]
+        self.delivery_c = db["delivery_log"]
+        self.tenants_c = db["tenants"]
+        self.enterprise_c = db["enterprise_requests"]
+        self.counters_c = db["counters"]
+        self.members_c.create_index("invite", unique=True, sparse=True)
+        self.grants_c.create_index("source", unique=True, sparse=True)
+        self.grants_c.create_index([("uid", 1), ("stop", -1)])
+        self.queue_c.create_index([("done", 1), ("due", 1), ("priority", -1)])
+        self.queue_c.create_index("tag", unique=True, sparse=True)
+        self.referrals_c.create_index("order_ref", unique=True)
+        self.referrals_c.create_index("referrer_uid")
+        self.delivery_c.create_index(
+            [("event_key", 1), ("channel", 1), ("dest_hash", 1)], unique=True
         )
-        applied = {r[0] for r in self.sql("SELECT version FROM schema_migrations")}
-        ts = now()
-        if 1 not in applied:
-            cols = {r[1] for r in self.sql("PRAGMA table_info(members)")}
-            additions = [
-                ("lang", "TEXT NOT NULL DEFAULT 'en'"),
-                ("trial_granted", "INTEGER NOT NULL DEFAULT 0"),
-                ("trial_bonus_sec", "INTEGER NOT NULL DEFAULT 0"),
-                ("wa_verified", "INTEGER NOT NULL DEFAULT 0"),
-                ("wa_number", "TEXT NOT NULL DEFAULT ''"),
-                ("wa_pending_code", "TEXT NOT NULL DEFAULT ''"),
-                ("wa_presence_optin", "INTEGER NOT NULL DEFAULT 0"),
-                ("discord_enabled", "INTEGER NOT NULL DEFAULT 0"),
-                ("discord_target", "TEXT NOT NULL DEFAULT ''"),
-                ("alerts_master", "INTEGER NOT NULL DEFAULT 1"),
-                ("alert_removed", "INTEGER NOT NULL DEFAULT 1"),
-                ("alert_recovered", "INTEGER NOT NULL DEFAULT 1"),
-            ]
-            with self.atomic():
-                for col, decl in additions:
-                    if col not in cols:
-                        self.sql(f"ALTER TABLE members ADD COLUMN {col} {decl}")
-                self.sql(
-                    """CREATE TABLE IF NOT EXISTS auto_quotas(
-                        tier TEXT PRIMARY KEY,
-                        max_watches INTEGER NOT NULL,
-                        unlimited INTEGER NOT NULL DEFAULT 0,
-                        allowed_platforms TEXT NOT NULL DEFAULT ''
-                    )"""
-                )
-                self.db.executemany(
-                    "INSERT OR IGNORE INTO auto_quotas VALUES(?,?,?,?)",
-                    [
-                        ("Basic", 0, 0, ""),
-                        ("Pro", 1, 0, ""),
-                        ("Premium", 1, 0, ""),
-                        ("Trial", 15, 0, "instagram,tiktok,facebook"),
-                    ],
-                )
-                self.sql(
-                    """CREATE TABLE IF NOT EXISTS referrals_ledger(
-                        id INTEGER PRIMARY KEY,
-                        referrer_uid INTEGER NOT NULL REFERENCES members,
-                        referred_uid INTEGER NOT NULL REFERENCES members,
-                        order_ref TEXT NOT NULL,
-                        currency TEXT NOT NULL,
-                        gross_amount INTEGER NOT NULL,
-                        rate_bps INTEGER NOT NULL DEFAULT 2000,
-                        commission_amount INTEGER NOT NULL,
-                        status TEXT NOT NULL,
-                        created_at INTEGER NOT NULL,
-                        UNIQUE(order_ref)
-                    )"""
-                )
-                self.sql(
-                    """CREATE TABLE IF NOT EXISTS referral_adjustments(
-                        id INTEGER PRIMARY KEY,
-                        ledger_id INTEGER REFERENCES referrals_ledger(id),
-                        referrer_uid INTEGER NOT NULL,
-                        currency TEXT NOT NULL,
-                        delta_amount INTEGER NOT NULL,
-                        reason TEXT NOT NULL,
-                        created_at INTEGER NOT NULL
-                    )"""
-                )
-                self.sql(
-                    """CREATE TABLE IF NOT EXISTS delivery_log(
-                        id INTEGER PRIMARY KEY,
-                        event_key TEXT NOT NULL,
-                        uid INTEGER NOT NULL,
-                        channel TEXT NOT NULL,
-                        dest_hash TEXT NOT NULL,
-                        dest_masked TEXT NOT NULL,
-                        status TEXT NOT NULL,
-                        attempts INTEGER NOT NULL DEFAULT 0,
-                        provider_ref TEXT NOT NULL DEFAULT '',
-                        error_code TEXT NOT NULL DEFAULT '',
-                        updated_at INTEGER NOT NULL,
-                        UNIQUE(event_key, channel, dest_hash)
-                    )"""
-                )
-                self.sql("INSERT OR IGNORE INTO schema_migrations VALUES(1, 'ledger_v1', ?)", (ts,))
-                self.sql("PRAGMA user_version=1")
-        if 2 not in applied:
-            with self.atomic():
-                self.sql(
-                    """CREATE TABLE IF NOT EXISTS tenants(
-                        tenant_id TEXT PRIMARY KEY,
-                        owner_uid INTEGER NOT NULL,
-                        brand_name TEXT NOT NULL,
-                        tier_required TEXT NOT NULL,
-                        enabled INTEGER NOT NULL DEFAULT 1,
-                        token_digest TEXT NOT NULL UNIQUE,
-                        bot_username TEXT NOT NULL,
-                        recipient_uid INTEGER NOT NULL,
-                        footer TEXT NOT NULL DEFAULT '',
-                        sales_count INTEGER NOT NULL DEFAULT 0,
-                        sales_amount INTEGER NOT NULL DEFAULT 0,
-                        sales_currency TEXT NOT NULL DEFAULT 'USD_CENTS',
-                        created_at INTEGER NOT NULL
-                    )"""
-                )
-                self.sql(
-                    """CREATE TABLE IF NOT EXISTS enterprise_requests(
-                        id INTEGER PRIMARY KEY,
-                        uid INTEGER NOT NULL REFERENCES members,
-                        kind TEXT NOT NULL,
-                        brand_name TEXT NOT NULL,
-                        note TEXT NOT NULL,
-                        status TEXT NOT NULL DEFAULT 'pending',
-                        created_at INTEGER NOT NULL
-                    )"""
-                )
-                self.sql("INSERT OR IGNORE INTO schema_migrations VALUES(2, 'ledger_v2_tenants', ?)", (ts,))
-                self.sql("PRAGMA user_version=2")
+        self.tenants_c.create_index("token_digest", unique=True, sparse=True)
+        db["dm_events"].create_index("_id", unique=True)
+        db["wa_events"].create_index("_id", unique=True)
+        for tier, values in zip(TIERS, DEFAULTS):
+            self.plans_c.update_one(
+                {"_id": tier},
+                {"$setOnInsert": {"_id": tier, "tier": tier, **dict(zip(FIELDS, values))}},
+                upsert=True,
+            )
+        for tier, max_w, unlimited, plats in (
+            ("Basic", 0, 0, ""),
+            ("Pro", 1, 0, ""),
+            ("Premium", 1, 0, ""),
+            ("Trial", 15, 0, "instagram,tiktok,facebook"),
+        ):
+            self.quotas_c.update_one(
+                {"_id": tier},
+                {
+                    "$setOnInsert": {
+                        "_id": tier,
+                        "tier": tier,
+                        "max_watches": max_w,
+                        "unlimited": unlimited,
+                        "allowed_platforms": plats,
+                    }
+                },
+                upsert=True,
+            )
 
     @contextmanager
     def atomic(self):
-        self.sql("BEGIN IMMEDIATE")
-        try:
-            yield
-            self.db.commit()
-        except BaseException:
-            self.db.rollback()
-            raise
+        """Compatibility shim: Mongo operations below are individually atomic
+        (single-document updates, unique indexes, counters), so no
+        multi-document transaction is needed or assumed."""
+        yield
+
+    def _next_id(self, name):
+        doc = self.counters_c.find_one_and_update(
+            {"_id": name}, {"$inc": {"seq": 1}}, upsert=True,
+            return_document=ReturnDocument.AFTER,
+        )
+        return doc["seq"]
 
     def event(self, category, uid=None):
-        self.sql("INSERT INTO events VALUES(?,?,?)", (now(), category, uid))
+        self.events_c.insert_one({"at": now(), "category": category, "uid": uid})
         print(json.dumps(dict(time=now(), event=category)), flush=True)
 
     def member(self, uid):
-        row = self.sql("SELECT * FROM members WHERE uid=?", (uid,)).fetchone()
-        if not row:
+        doc = self.members_c.find_one({"_id": int(uid)})
+        if not doc:
             raise Denied("Unknown member.")
-        return row
+        return _pub(doc)
 
     def set_language(self, uid, lang):
         code = normalize_lang(lang)
-        self.sql("UPDATE members SET lang=? WHERE uid=?", (code, uid))
+        self.members_c.update_one({"_id": int(uid)}, {"$set": {"lang": code}})
         return code
 
+    def update_member(self, uid, **fields):
+        if fields:
+            self.members_c.update_one({"_id": int(uid)}, {"$set": fields})
+
+    def toggle_member_field(self, uid, field):
+        current = self.member(uid).get(field, 0)
+        new = 0 if current else 1
+        self.members_c.update_one(
+            {"_id": int(uid), field: current}, {"$set": {field: new}}
+        )
+        return new
+
+    def increment_checks(self, uid):
+        self.members_c.update_one({"_id": int(uid)}, {"$inc": {"checks": 1}})
+
+    def list_member_uids(self, exclude=None):
+        query = {"blocked": 0}
+        if exclude is not None:
+            query["_id"] = {"$ne": int(exclude)}
+        return [d["_id"] for d in self.members_c.find(query, {"_id": 1})]
+
     def register(self, uid, payload=""):
+        uid = int(uid)
         ref = None
         source = payload if payload in ("instagram", "reel", "qr", "dm", "group") else "direct"
         if payload.startswith("ref_"):
-            row = self.sql(
-                "SELECT uid FROM members WHERE invite=? AND blocked=0 AND uid<>?",
-                (payload[4:], uid),
-            ).fetchone()
+            row = self.members_c.find_one(
+                {"invite": payload[4:], "blocked": 0, "_id": {"$ne": uid}}, {"_id": 1}
+            )
             if row:
-                ref, source = row[0], "referral"
-        self.sql(
-            """INSERT INTO members(uid,joined,seen,invite,ref,source,requests)
-                    VALUES(?,?,?,?,?,?,1) ON CONFLICT(uid) DO UPDATE SET
-                    seen=excluded.seen,requests=requests+1""",
-            (uid, now(), now(), secrets.token_urlsafe(12), ref, source),
+                ref, source = row["_id"], "referral"
+        stamp = now()
+        self.members_c.update_one(
+            {"_id": uid},
+            {
+                "$setOnInsert": {
+                    "_id": uid,
+                    "uid": uid,
+                    "joined": stamp,
+                    "invite": secrets.token_urlsafe(12),
+                    "ref": ref,
+                    "source": source,
+                    **_MEMBER_DEFAULTS,
+                },
+                "$set": {"seen": stamp},
+                "$inc": {"requests": 1},
+            },
+            upsert=True,
         )
         return self.member(uid)
 
@@ -270,39 +234,56 @@ class Ledger:
         days, watches, _ = trial_config()
         if days <= 0 or watches <= 0:
             return False, 0, 0
-        with self.atomic():
-            user = self.member(uid)
-            if user["blocked"] or user["trial_granted"] or user["requests"] > 1:
-                return False, 0, 0
-            if self.sql("SELECT 1 FROM grants WHERE uid=?", (uid,)).fetchone():
-                self.sql("UPDATE members SET trial_granted=1 WHERE uid=?", (uid,))
-                return False, 0, 0
-            start = now()
-            bonus_sec = 6 * HOUR if (user["ref"] and not user["trial_bonus_sec"]) else 0
-            stop = start + days * DAY + bonus_sec
-            self.sql(
-                "UPDATE members SET trial_granted=1, trial_bonus_sec=? WHERE uid=?",
-                (bonus_sec, uid),
+        user = self.member(uid)
+        if user["blocked"] or user["trial_granted"] or user["requests"] > 1:
+            return False, 0, 0
+        if self.grants_c.find_one({"uid": int(uid)}, {"_id": 1}):
+            self.update_member(uid, trial_granted=1)
+            return False, 0, 0
+        start = now()
+        bonus_sec = 6 * HOUR if (user.get("ref") and not user.get("trial_bonus_sec")) else 0
+        claimed = self.members_c.find_one_and_update(
+            {"_id": int(uid), "trial_granted": 0},
+            {"$set": {"trial_granted": 1, "trial_bonus_sec": bonus_sec}},
+        )
+        if not claimed:
+            return False, 0, 0
+        stop = start + days * DAY + bonus_sec
+        try:
+            self.grants_c.insert_one(
+                {
+                    "id": self._next_id("grants"),
+                    "uid": int(uid),
+                    "tier": "Trial",
+                    "start": start,
+                    "stop": stop,
+                    "source": f"trial:{uid}",
+                    "void": 0,
+                }
             )
-            self.sql(
-                "INSERT INTO grants(uid,tier,start,stop,source) VALUES(?,?,?,?,?)",
-                (uid, "Trial", start, stop, f"trial:{uid}"),
-            )
-            self.event("trial_granted", uid)
-            return True, stop, (6 if bonus_sec else 0)
+        except DuplicateKeyError:
+            return False, 0, 0
+        self.event("trial_granted", uid)
+        return True, stop, (6 if bonus_sec else 0)
 
     def apply_reference_quota_profile(self):
         """Configure reference comparison watch allowances in an isolated sandbox fixture."""
-        with self.atomic():
-            self.sql("INSERT OR REPLACE INTO auto_quotas VALUES('Basic', 80, 0, '')")
-            self.sql("INSERT OR REPLACE INTO auto_quotas VALUES('Pro', 150, 0, '')")
-            self.sql("INSERT OR REPLACE INTO auto_quotas VALUES('Premium', 0, 1, '')")
+        for tier, values in (
+            ("Basic", {"max_watches": 80, "unlimited": 0, "allowed_platforms": ""}),
+            ("Pro", {"max_watches": 150, "unlimited": 0, "allowed_platforms": ""}),
+            ("Premium", {"max_watches": 0, "unlimited": 1, "allowed_platforms": ""}),
+        ):
+            self.quotas_c.update_one(
+                {"_id": tier},
+                {"$set": values, "$setOnInsert": {"_id": tier, "tier": tier}},
+                upsert=True,
+            )
 
     def auto_quota(self, uid):
         """Return dict(tier, max_watches, unlimited, allowed_platforms) without accidental 0->unlimited."""
         current = self.active(uid)
         tier = current["tier"] if current else "Basic"
-        row = self.sql("SELECT * FROM auto_quotas WHERE tier=?", (tier,)).fetchone()
+        row = self.quotas_c.find_one({"_id": tier})
         if not row:
             return {"tier": tier, "max_watches": 0, "unlimited": False, "allowed_platforms": set()}
         unlimited = bool(row["unlimited"])
@@ -312,7 +293,7 @@ class Ledger:
             max_watches = trial_watches
             platforms = set(trial_plats)
         else:
-            raw_p = (row["allowed_platforms"] or "").strip()
+            raw_p = (row.get("allowed_platforms") or "").strip()
             platforms = set(raw_p.split(",")) if raw_p else None
         return {
             "tier": tier,
@@ -321,11 +302,20 @@ class Ledger:
             "allowed_platforms": platforms,
         }
 
+    def auto_quota_row(self, tier):
+        row = self.quotas_c.find_one({"_id": tier})
+        return _pub(row) if row else None
+
     def plan(self, tier):
-        row = self.sql("SELECT * FROM plans WHERE tier=?", (tier,)).fetchone()
+        row = self.plans_c.find_one({"_id": tier})
         if not row:
             raise Denied("Choose Basic, Pro or Premium.")
-        return row
+        return _pub(row)
+
+    def all_plans(self):
+        plans = [_pub(d) for d in self.plans_c.find({})]
+        plans.sort(key=lambda p: TIERS.index(p["tier"]) if p["tier"] in TIERS else len(TIERS))
+        return plans
 
     def configure(self, tier, values):
         self.plan(tier)
@@ -343,18 +333,29 @@ class Ledger:
             and all(v == 0 if tier == "Basic" else 1 <= v <= 100000 for v in prices)
         ):
             raise Denied("Check limits, flags and prices. WhatsApp requires monitoring.")
-        self.sql(
-            "UPDATE plans SET " + ",".join(k + "=?" for k in FIELDS) + " WHERE tier=?",
-            (*values, tier),
-        )
+        self.plans_c.update_one({"_id": tier}, {"$set": dict(zip(FIELDS, values))})
         self.event("plan_changed")
 
     def active(self, uid):
-        return self.sql(
-            """SELECT * FROM grants WHERE uid=? AND void=0 AND start<=? AND stop>?
-             ORDER BY tier='Premium' DESC, tier='Pro' DESC, stop DESC LIMIT 1""",
-            (uid, now(), now()),
-        ).fetchone()
+        stamp = now()
+        candidates = list(
+            self.grants_c.find(
+                {"uid": int(uid), "void": 0, "start": {"$lte": stamp}, "stop": {"$gt": stamp}}
+            )
+        )
+        if not candidates:
+            return None
+        candidates.sort(
+            key=lambda g: (_TIER_RANK.get(g["tier"], 0), g["stop"]), reverse=True
+        )
+        return _pub(candidates[0])
+
+    def list_grants(self, uid, *, only_active=False, limit=4):
+        query = {"uid": int(uid), "void": 0}
+        if only_active:
+            query["stop"] = {"$gt": now()}
+        rows = self.grants_c.find(query).sort("start", 1).limit(limit)
+        return [_pub(d) for d in rows]
 
     def access(self, uid):
         current = self.active(uid)
@@ -369,22 +370,30 @@ class Ledger:
         if tier not in TIERS[1:] or not 1 <= days <= 3660 or self.member(uid)["blocked"]:
             raise Denied("Invalid term, tier or restricted account.")
         # A lower tier waits for all paid time. Premium upgrades take effect now.
-        end = self.sql(
-            """SELECT max(stop) FROM grants WHERE uid=? AND void=0
-                        AND (tier=? OR ?='Pro') AND tier<>'Trial'""",
-            (uid, tier, tier),
-        ).fetchone()[0]
+        query = {"uid": int(uid), "void": 0, "tier": {"$ne": "Trial"}}
+        if tier != "Pro":
+            query["tier"] = tier
+        end_doc = self.grants_c.find(query, {"stop": 1}).sort("stop", -1).limit(1)
+        end_row = next(iter(end_doc), None)
+        end = end_row["stop"] if end_row else 0
         start = max(now(), end or 0)
-        self.sql(
-            "INSERT INTO grants(uid,tier,start,stop,source) VALUES(?,?,?,?,?)",
-            (uid, tier, start, start + days * DAY, source),
+        self.grants_c.insert_one(
+            {
+                "id": self._next_id("grants"),
+                "uid": int(uid),
+                "tier": tier,
+                "start": start,
+                "stop": start + days * DAY,
+                "source": source,
+                "void": 0,
+            }
         )
         return start, start + days * DAY
 
     def credit_referral(self, referred_uid, order_ref, amount, currency):
         """Record 20% commission on a qualifying settled order (idempotent, integer minor units)."""
         user = self.member(referred_uid)
-        referrer = user["ref"]
+        referrer = user.get("ref")
         if not referrer or referrer == referred_uid or amount <= 0:
             return 0
         if self.member(referrer)["blocked"]:
@@ -392,77 +401,111 @@ class Ledger:
         commission = (int(amount) * 2000) // 10000  # 20% floor rounding to minor unit
         if commission <= 0:
             return 0
-        cur = self.sql(
-            """INSERT OR IGNORE INTO referrals_ledger
-               (referrer_uid, referred_uid, order_ref, currency, gross_amount, rate_bps, commission_amount, status, created_at)
-               VALUES(?,?,?,?,?,2000,?,'credited',?)""",
-            (referrer, referred_uid, order_ref, currency, int(amount), commission, now()),
-        )
-        if cur.rowcount:
-            lid = cur.lastrowid
-            self.sql(
-                "INSERT INTO referral_adjustments(ledger_id, referrer_uid, currency, delta_amount, reason, created_at) VALUES(?,?,?,?,?,?)",
-                (lid, referrer, currency, commission, f"commission:{order_ref}", now()),
+        try:
+            inserted = self.referrals_c.insert_one(
+                {
+                    "referrer_uid": referrer,
+                    "referred_uid": int(referred_uid),
+                    "order_ref": order_ref,
+                    "currency": currency,
+                    "gross_amount": int(amount),
+                    "rate_bps": 2000,
+                    "commission_amount": commission,
+                    "status": "credited",
+                    "created_at": now(),
+                }
             )
-            return commission
-        return 0
+        except DuplicateKeyError:
+            return 0
+        self.adjustments_c.insert_one(
+            {
+                "ledger_id": str(inserted.inserted_id),
+                "referrer_uid": referrer,
+                "currency": currency,
+                "delta_amount": commission,
+                "reason": f"commission:{order_ref}",
+                "created_at": now(),
+            }
+        )
+        return commission
 
     def reverse_referral(self, order_ref):
         """Reverse referral commission when an order is refunded."""
-        row = self.sql(
-            "SELECT * FROM referrals_ledger WHERE order_ref=? AND status='credited'", (order_ref,)
-        ).fetchone()
+        row = self.referrals_c.find_one_and_update(
+            {"order_ref": order_ref, "status": "credited"},
+            {"$set": {"status": "reversed"}},
+        )
         if not row:
             return False
-        updated = self.sql(
-            "UPDATE referrals_ledger SET status='reversed' WHERE id=? AND status='credited'",
-            (row["id"],),
-        ).rowcount
-        if updated:
-            self.sql(
-                "INSERT INTO referral_adjustments(ledger_id, referrer_uid, currency, delta_amount, reason, created_at) VALUES(?,?,?,?,?,?)",
-                (
-                    row["id"],
-                    row["referrer_uid"],
-                    row["currency"],
-                    -row["commission_amount"],
-                    f"refund_reversal:{order_ref}",
-                    now(),
-                ),
-            )
-            return True
-        return False
+        self.adjustments_c.insert_one(
+            {
+                "ledger_id": str(row["_id"]),
+                "referrer_uid": row["referrer_uid"],
+                "currency": row["currency"],
+                "delta_amount": -row["commission_amount"],
+                "reason": f"refund_reversal:{order_ref}",
+                "created_at": now(),
+            }
+        )
+        return True
 
     def referral_stats(self, uid):
-        joined = self.sql("SELECT count(*) FROM members WHERE ref=?", (uid,)).fetchone()[0]
-        by_currency = self.sql(
-            """SELECT currency,
-               sum(CASE WHEN status='credited' THEN commission_amount ELSE 0 END) AS net,
-               sum(CASE WHEN status='reversed' THEN commission_amount ELSE 0 END) AS reversed,
-               count(*) AS orders
-               FROM referrals_ledger WHERE referrer_uid=? GROUP BY currency""",
-            (uid,),
-        ).fetchall()
-        adjustments = self.sql(
-            "SELECT currency, delta_amount, reason, created_at FROM referral_adjustments WHERE referrer_uid=? ORDER BY id DESC LIMIT 10",
-            (uid,),
-        ).fetchall()
-        return {"joined": joined, "earnings": [dict(r) for r in by_currency], "adjustments": [dict(r) for r in adjustments]}
+        joined = self.members_c.count_documents({"ref": int(uid)})
+        by_currency = {}
+        for row in self.referrals_c.find({"referrer_uid": int(uid)}):
+            agg = by_currency.setdefault(
+                row["currency"], {"currency": row["currency"], "net": 0, "reversed": 0, "orders": 0}
+            )
+            if row["status"] == "credited":
+                agg["net"] += row["commission_amount"]
+            else:
+                agg["reversed"] += row["commission_amount"]
+            agg["orders"] += 1
+        adjustments = [
+            _pub(d)
+            for d in self.adjustments_c.find({"referrer_uid": int(uid)})
+            .sort("_id", -1)
+            .limit(10)
+        ]
+        return {"joined": joined, "earnings": list(by_currency.values()), "adjustments": adjustments}
 
     def record_delivery(self, event_key, uid, channel, dest, status, *, provider_ref="", error_code=""):
         """Deduplicated delivery attempt & outcome log without exposing raw destination."""
         dest_str = str(dest or "")
         dest_hash = hashlib.sha256(dest_str.encode()).hexdigest()[:24]
         masked = ("••••" + dest_str[-4:]) if len(dest_str) >= 4 else "••••"
-        self.sql(
-            """INSERT INTO delivery_log(event_key, uid, channel, dest_hash, dest_masked, status, attempts, provider_ref, error_code, updated_at)
-               VALUES(?,?,?,?,?,?,1,?,?,?)
-               ON CONFLICT(event_key, channel, dest_hash) DO UPDATE SET
-               status=excluded.status, attempts=attempts+1,
-               provider_ref=CASE WHEN excluded.provider_ref<>'' THEN excluded.provider_ref ELSE provider_ref END,
-               error_code=excluded.error_code, updated_at=excluded.updated_at""",
-            (event_key, uid, channel, dest_hash, masked, status, provider_ref, error_code, now()),
+        update = {
+            "$set": {
+                "uid": int(uid),
+                "dest_masked": masked,
+                "status": status,
+                "error_code": error_code,
+                "updated_at": now(),
+            },
+            "$setOnInsert": {
+                "event_key": event_key,
+                "channel": channel,
+                "dest_hash": dest_hash,
+                "attempts": 0,
+                "provider_ref": provider_ref or "",
+            },
+            "$inc": {"attempts": 1},
+        }
+        if provider_ref:
+            update["$set"]["provider_ref"] = provider_ref
+        self.delivery_c.update_one(
+            {"event_key": event_key, "channel": channel, "dest_hash": dest_hash},
+            update,
+            upsert=True,
         )
+
+    def recent_deliveries(self, uid, limit=5):
+        rows = (
+            self.delivery_c.find({"uid": int(uid)})
+            .sort("updated_at", -1)
+            .limit(limit)
+        )
+        return [_pub(d) for d in rows]
 
     def coupon(self, code, tier, days, uses, valid):
         if not (
@@ -473,52 +516,300 @@ class Ledger:
             and 1 <= uses <= 100000
         ):
             raise Denied("Invalid coupon settings.")
-        if not self.sql(
-            "INSERT OR IGNORE INTO coupons VALUES(?,?,?,?,?)",
-            (code, tier, days, uses, now() + valid * DAY),
-        ).rowcount:
-            raise Denied("Code already exists.")
+        try:
+            self.coupons_c.insert_one(
+                {
+                    "_id": code,
+                    "code": code,
+                    "tier": tier,
+                    "days": days,
+                    "remaining": uses,
+                    "expires": now() + valid * DAY,
+                    "created": now(),
+                }
+            )
+        except DuplicateKeyError:
+            raise Denied("Code already exists.") from None
 
     def redeem(self, uid, code):
         code = code.strip().upper()
-        with self.atomic():
-            row = self.sql(
-                "SELECT * FROM coupons WHERE code=? AND remaining>0 AND expires>?", (code, now())
-            ).fetchone()
-            source = f"coupon:{code}:{uid}"
-            if not row or self.sql("SELECT 1 FROM grants WHERE source=?", (source,)).fetchone():
-                raise Denied("Invalid, expired or already used code.")
-            self.sql("UPDATE coupons SET remaining=remaining-1 WHERE code=?", (code,))
-            return row["tier"], *self.grant(uid, row["tier"], row["days"], source)
+        row = self.coupons_c.find_one(
+            {"_id": code, "remaining": {"$gt": 0}, "expires": {"$gt": now()}}
+        )
+        source = f"coupon:{code}:{uid}"
+        if (
+            not row
+            or self.grants_c.find_one({"source": source}, {"_id": 1})
+            or self.member(uid)["blocked"]
+        ):
+            raise Denied("Invalid, expired or already used code.")
+        claimed = self.coupons_c.find_one_and_update(
+            {"_id": code, "remaining": {"$gt": 0}, "expires": {"$gt": now()}},
+            {"$inc": {"remaining": -1}},
+            return_document=ReturnDocument.BEFORE,
+        )
+        if not claimed:
+            raise Denied("Invalid, expired or already used code.")
+        return claimed["tier"], *self.grant(uid, claimed["tier"], claimed["days"], source)
 
     def enqueue(self, uid, body, kind="notice", tag=None):
-        self.sql(
-            """INSERT OR IGNORE INTO queue(uid,body,kind,priority,due,tag)
-                    VALUES(?,?,?,?,?,?)""",
-            (uid, body, kind, self.access(uid)["priority"], now(), tag),
+        queue_id = self._next_id("queue")
+        doc = {
+            "_id": queue_id,
+            "id": queue_id,
+            "uid": int(uid),
+            "body": body,
+            "kind": kind,
+            "priority": self.access(uid)["priority"],
+            "due": now(),
+            "attempts": 0,
+            "done": 0,
+        }
+        if tag is not None:
+            doc["tag"] = tag
+            self.queue_c.update_one(
+                {"tag": tag}, {"$setOnInsert": doc}, upsert=True
+            )
+        else:
+            self.queue_c.insert_one(doc)
+
+    def next_queue_item(self):
+        doc = self.queue_c.find_one(
+            {"done": 0, "due": {"$lte": now()}},
+            sort=[("priority", -1), ("_id", 1)],
+        )
+        if not doc:
+            return None
+        out = _pub(doc)
+        out["id"] = str(doc["_id"])
+        return out
+
+    def finish_queue_item(self, item_id, done, due):
+        self.queue_c.update_one(
+            {"_id": int(item_id)},
+            {"$set": {"done": done, "due": due}, "$inc": {"attempts": 1}},
         )
 
+    def prune_events(self, before_ts):
+        self.events_c.delete_many({"at": {"$lt": before_ts}})
+
+    def prune_queue(self, before_ts):
+        self.queue_c.delete_many({"done": {"$in": [1, 2]}, "due": {"$lt": before_ts}})
+
     def reminders(self):
-        for row in self.sql(
-            """SELECT * FROM grants WHERE void=0 AND start<=? AND stop BETWEEN ? AND ?
-           AND NOT EXISTS(SELECT 1 FROM grants g WHERE g.uid=grants.uid AND g.void=0
-               AND g.start<=grants.stop AND g.stop>grants.stop)""",
-            (now(), now() - DAY, now() + 3 * DAY),
-        ):
-            expired = row["stop"] <= now()
+        stamp = now()
+        rows = list(
+            self.grants_c.find(
+                {
+                    "void": 0,
+                    "start": {"$lte": stamp},
+                    "stop": {"$gte": stamp - DAY, "$lte": stamp + 3 * DAY},
+                }
+            )
+        )
+        for row in rows:
+            later = self.grants_c.find_one(
+                {
+                    "uid": row["uid"],
+                    "void": 0,
+                    "_id": {"$ne": row["_id"]},
+                    "start": {"$lte": row["stop"]},
+                    "stop": {"$gt": row["stop"]},
+                },
+                {"_id": 1},
+            )
+            if later:
+                continue
+            expired = row["stop"] <= stamp
             verb = "ended" if expired else "ends"
             self.enqueue(
                 row["uid"],
                 f"{row['tier']} {verb} {date(row['stop'])}. View access in /plans.",
                 "renew",
-                f"{verb}:{row['id']}",
+                f"{verb}:{row.get('id')}",
             )
 
+    def set_health(self, name):
+        self.health_c.update_one(
+            {"_id": name}, {"$set": {"name": name, "at": now()}}, upsert=True
+        )
+
+    def health_at(self, name):
+        row = self.health_c.find_one({"_id": name})
+        return row["at"] if row else None
+
+    def health_recent_count(self, names, since_ts):
+        return self.health_c.count_documents(
+            {"_id": {"$in": list(names)}, "at": {"$gt": since_ts}}
+        )
+
+    def mark_once(self, collection, digest):
+        """Insert-if-absent for replay windows (portal dm/wa event digests)."""
+        coll = self.db[collection]
+        try:
+            coll.insert_one({"_id": digest, "at": now()})
+            return True
+        except DuplicateKeyError:
+            return False
+
+    def prune_once(self, collection, before_ts):
+        self.db[collection].delete_many({"at": {"$lt": before_ts}})
+
+    def add_ticket(self, uid, body):
+        ticket_id = self._next_id("tickets")
+        self.tickets_c.insert_one(
+            {
+                "_id": ticket_id,
+                "id": ticket_id,
+                "uid": int(uid),
+                "body": body,
+                "created": now(),
+                "answer": None,
+            }
+        )
+        return ticket_id
+
+    def list_tickets(self, limit=25):
+        return [_pub(d) for d in self.tickets_c.find({}).sort("_id", -1).limit(limit)]
+
+    def answer_ticket(self, ticket_id, answer):
+        self.tickets_c.update_one({"_id": int(ticket_id)}, {"$set": {"answer": answer}})
+
+    # -- admin reporting --
+    def admin_stats(self):
+        """(members, active_24h, requests, checks) across the member base."""
+        cutoff = now() - DAY
+        members_count = active = requests = checks = 0
+        for doc in self.members_c.find({}, {"seen": 1, "requests": 1, "checks": 1}):
+            members_count += 1
+            if (doc.get("seen") or 0) > cutoff:
+                active += 1
+            requests += doc.get("requests") or 0
+            checks += doc.get("checks") or 0
+        return members_count, active, requests, checks
+
+    def tier_counts(self):
+        counts = {}
+        for doc in self.members_c.find({}, {"_id": 1}):
+            current = self.active(doc["_id"])
+            tier = (
+                current["tier"]
+                if current and current["tier"] in TIERS
+                else "Basic"
+            )
+            counts[tier] = counts.get(tier, 0) + 1
+        return counts
+
+    def queue_counts(self):
+        return (
+            self.queue_c.count_documents({"done": 0}),
+            self.queue_c.count_documents({"done": -1}),
+        )
+
+    def health_rows(self):
+        return [(d["name"], d["at"]) for d in self.health_c.find({}).sort("name", 1)]
+
+    def review_queue(self, limit=8):
+        rows = (
+            self.queue_c.find({"done": -1})
+            .sort("_id", 1)
+            .limit(limit)
+        )
+        return [_pub(d) for d in rows]
+
+    def resolve_queue_review(self, qid, retry):
+        if retry:
+            result = self.queue_c.update_one(
+                {"_id": int(qid), "done": -1},
+                {"$set": {"done": 0, "attempts": 0, "due": now()}},
+            )
+        else:
+            result = self.queue_c.update_one(
+                {"_id": int(qid), "done": -1}, {"$set": {"done": 2}}
+            )
+        return bool(result.matched_count)
+
+    def admin_users(self, offset=0, limit=9):
+        rows = (
+            self.members_c.find({}, {"uid": 1, "blocked": 1, "seen": 1})
+            .sort("seen", -1)
+            .skip(offset)
+            .limit(limit)
+        )
+        return [(d["uid"], d["blocked"], d["seen"]) for d in rows]
+
+    def unanswered_tickets(self, offset=0, limit=9):
+        rows = (
+            self.tickets_c.find({"answer": None})
+            .sort("_id", 1)
+            .skip(offset)
+            .limit(limit)
+        )
+        return [(d["id"], d["uid"], d["body"]) for d in rows]
+
+    def recent_coupons(self, offset=0, limit=9):
+        rows = (
+            self.coupons_c.find({})
+            .sort([("created", -1), ("_id", -1)])
+            .skip(offset)
+            .limit(limit)
+        )
+        return [(d["code"], d["tier"], d["remaining"], d["expires"]) for d in rows]
+
+    def referral_sources(self, offset=0, limit=9):
+        groups = {}
+        for doc in self.members_c.find({}, {"source": 1, "ref": 1}):
+            key = (doc.get("source"), doc.get("ref"))
+            groups[key] = groups.get(key, 0) + 1
+        ordered = sorted(groups.items(), key=lambda kv: kv[1], reverse=True)
+        return [
+            (source, ref, count) for (source, ref), count in ordered[offset : offset + limit]
+        ]
+
+    def recent_events(self, offset=0, limit=9):
+        rows = self.events_c.find({}).sort("_id", -1).skip(offset).limit(limit)
+        return [
+            (
+                d["category"],
+                d.get("uid"),
+                datetime.fromtimestamp(d["at"], UTC).strftime("%Y-%m-%d %H:%M:%S"),
+            )
+            for d in rows
+        ]
+
+    def ticket_body(self, ticket_id):
+        doc = self.tickets_c.find_one({"_id": int(ticket_id)}, {"body": 1})
+        if not doc:
+            raise Denied("Ticket unavailable.")
+        return doc["body"]
+
+    def answer_ticket_once(self, ticket_id, answer):
+        """Answer only if still unanswered; returns recipient uid or None."""
+        doc = self.tickets_c.find_one_and_update(
+            {"_id": int(ticket_id), "answer": None}, {"$set": {"answer": answer}}
+        )
+        return doc["uid"] if doc else None
+
+    def revoke_grants(self, uid):
+        self.grants_c.update_many(
+            {"uid": int(uid)}, {"$set": {"void": 1}}
+        )
+
+    def disable_coupon(self, code):
+        self.coupons_c.update_one(
+            {"_id": code.upper()}, {"$set": {"remaining": 0}}
+        )
+
+    def broadcast_recipients(self):
+        return [
+            d["_id"]
+            for d in self.members_c.find(
+                {"news": 1, "blocked": 0}, {"_id": 1}
+            )
+        ]
+
     def usage(self, ui):
-        targets, cases = ui.store.conn.execute(
-            "SELECT (SELECT count(*) FROM monitors),(SELECT count(*) FROM cases)"
-        ).fetchone()
-        # Include retained files after record deletion; tolerate files removed concurrently.
+        targets, cases, evidence_count = ui.store.counts()
         size = 0
         if ui.store.root.is_dir():
             for f in ui.store.root.glob("*/*"):
@@ -533,18 +824,17 @@ class Ledger:
         if ui.allow_meta:
             return
         plan = self.access(ui.admin)
+        monitors, cases, evidence_count = ui.store.counts()
         if kind == "targets":
             username = value.strip().lstrip("@").lower()
-            if ui.store.conn.execute(
-                "SELECT 1 FROM monitors WHERE username=?", (username,)
-            ).fetchone():
+            if ui.store.monitor_exists(username):
                 return
-            used = ui.store.conn.execute("SELECT count(*) FROM monitors").fetchone()[0]
+            used = monitors
         elif kind == "cases":
-            used = ui.store.conn.execute("SELECT count(*) FROM cases").fetchone()[0]
+            used = cases
         elif kind == "mib":
             used = self.usage(ui)[2] + value
-            if ui.store.conn.execute("SELECT count(*) FROM evidence").fetchone()[0] >= 5000:
+            if evidence_count >= 5000:
                 raise Denied("Attachment count limit reached. Contact /help.")
         else:
             raise ValueError("Unknown quota")

@@ -26,63 +26,94 @@ class MetaWorkflow:
     def __init__(self, store):
         self.store = store
 
+    def _drafts(self):
+        return self.store.col("meta_drafts")
+
+    def _fields_c(self):
+        return self.store.col("meta_fields")
+
     def create(self):
         cid = uuid4().hex
-        with self.store.conn as c:
-            c.execute(
-                "INSERT INTO meta_drafts VALUES(?,?,?)",
-                (cid, now(), json.dumps({"stage": "overview"})),
-            )
+        self._drafts().insert_one(
+            {
+                "_id": cid,
+                "tenant": self.store.tenant,
+                "created": now(),
+                "state": json.dumps({"stage": "overview"}),
+            }
+        )
         return cid
 
     def state(self, cid):
-        row = self.store.conn.execute(
-            "SELECT state FROM meta_drafts WHERE id=?", (cid,)
-        ).fetchone()
+        row = self._drafts().find_one(
+            {"_id": cid, "tenant": self.store.tenant}, {"state": 1}
+        )
         if not row:
             raise ValueError("Draft unavailable")
-        return json.loads(row[0])
+        return json.loads(row["state"])
 
     def set_state(self, cid, state):
-        with self.store.conn as c:
-            c.execute(
-                "UPDATE meta_drafts SET state=? WHERE id=?", (json.dumps(state), cid)
-            )
+        self._drafts().update_one(
+            {"_id": cid, "tenant": self.store.tenant},
+            {"$set": {"state": json.dumps(state)}},
+        )
 
     def fields(self, cid):
-        return self.store.conn.execute(
-            "SELECT id,label,required,max_length,answer FROM meta_fields WHERE cid=? ORDER BY position",
-            (cid,),
-        ).fetchall()
+        rows = (
+            self._fields_c()
+            .find({"tenant": self.store.tenant, "cid": cid})
+            .sort("position", 1)
+        )
+        return [
+            (
+                d["_id"],
+                d["label"],
+                d["required"],
+                d.get("max_length"),
+                d.get("answer"),
+            )
+            for d in rows
+        ]
 
     def add_field(self, cid, label, required, limit, edit_index=None):
         validate_label(label)
         if limit is not None and not 1 <= limit <= MAX_ANSWER:
             raise ValueError("Invalid limit")
-        with self.store.conn as c:
-            if edit_index is not None:
-                fields = self.fields(cid)
-                if not 0 <= edit_index < len(fields):
-                    raise ValueError("Invalid field")
-                fid, _, _, _, answer = fields[edit_index]
-                if answer and limit is not None and len(answer) > limit:
-                    raise ValueError(
-                        "Existing answer exceeds new limit; edit the answer first"
-                    )
-                c.execute(
-                    "UPDATE meta_fields SET label=?,required=?,max_length=? WHERE id=? AND cid=?",
-                    (label, int(required), limit, fid, cid),
+        if edit_index is not None:
+            fields = self.fields(cid)
+            if not 0 <= edit_index < len(fields):
+                raise ValueError("Invalid field")
+            fid, _, _, _, answer = fields[edit_index]
+            if answer and limit is not None and len(answer) > limit:
+                raise ValueError(
+                    "Existing answer exceeds new limit; edit the answer first"
                 )
-                return
-            count = c.execute(
-                "SELECT count(*) FROM meta_fields WHERE cid=?", (cid,)
-            ).fetchone()[0]
-            if count >= MAX_FIELDS:
-                raise ValueError("Too many fields")
-            c.execute(
-                "INSERT INTO meta_fields(cid,position,label,required,max_length) VALUES(?,?,?,?,?)",
-                (cid, count, label, int(required), limit),
+            self._fields_c().update_one(
+                {"_id": fid, "tenant": self.store.tenant, "cid": cid},
+                {
+                    "$set": {
+                        "label": label,
+                        "required": int(required),
+                        "max_length": limit,
+                    }
+                },
             )
+            return
+        count = self._fields_c().count_documents(
+            {"tenant": self.store.tenant, "cid": cid}
+        )
+        if count >= MAX_FIELDS:
+            raise ValueError("Too many fields")
+        self._fields_c().insert_one(
+            {
+                "tenant": self.store.tenant,
+                "cid": cid,
+                "position": count,
+                "label": label,
+                "required": int(required),
+                "max_length": limit,
+            }
+        )
 
     def answer(self, cid, index, value):
         fields = self.fields(cid)
@@ -93,11 +124,10 @@ class MetaWorkflow:
             raise ValueError("Required answer")
         if len(value) > (limit or MAX_ANSWER):
             raise ValueError("Answer too long")
-        with self.store.conn as c:
-            c.execute(
-                "UPDATE meta_fields SET answer=? WHERE id=? AND cid=?",
-                (value, fid, cid),
-            )
+        self._fields_c().update_one(
+            {"_id": fid, "tenant": self.store.tenant, "cid": cid},
+            {"$set": {"answer": value}},
+        )
 
     def render(self, cid):
         fields = self.fields(cid)
@@ -118,10 +148,12 @@ class MetaWorkflow:
                 else answer
             )
             rows.extend([label, mark, ""])
-        evidence = self.store.conn.execute(
-            "SELECT name,received,bytes,sha256 FROM meta_evidence WHERE cid=? ORDER BY rowid",
-            (cid,),
-        ).fetchall()
+        evidence = [
+            (d["name"], d["received"], d["bytes"], d["sha256"])
+            for d in self.store.col("meta_evidence")
+            .find({"tenant": self.store.tenant, "cid": cid})
+            .sort("_id", 1)
+        ]
         rows += ["Evidence inventory (local; attach manually in Meta):"]
         rows += [
             f"{name} | {received} | {size} bytes | SHA-256 {digest}"
@@ -132,9 +164,13 @@ class MetaWorkflow:
     async def handle(self, action, value, msg, ctx, state, show):
         if action == "meta":
             state.clear()
-            drafts = self.store.conn.execute(
-                "SELECT id,created FROM meta_drafts ORDER BY rowid DESC LIMIT 15"
-            ).fetchall()
+            drafts = [
+                (d["_id"], d["created"])
+                for d in self._drafts()
+                .find({"tenant": self.store.tenant}, {"created": 1})
+                .sort("_id", -1)
+                .limit(15)
+            ]
             await show(
                 "Meta request drafts. Enter only the form details you see; never send passwords, OTPs, cookies or session tokens.",
                 [("New Meta case", "mnew")]
@@ -263,9 +299,9 @@ class MetaWorkflow:
             missing = sum(
                 1 for _, _, req, _, ans in fields if req and not (ans or "").strip()
             )
-            count = self.store.conn.execute(
-                "SELECT count(*) FROM meta_evidence WHERE cid=?", (cid,)
-            ).fetchone()[0]
+            count = self.store.col("meta_evidence").count_documents(
+                {"tenant": self.store.tenant, "cid": cid}
+            )
             await show(
                 f"Meta case {cid[:8]}\nFields: {len(fields)} · Missing required: {missing}\nEvidence: {count}\nNo information is sent to Meta.",
                 [

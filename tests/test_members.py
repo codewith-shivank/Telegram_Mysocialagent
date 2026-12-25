@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, patch
 from evidence_store import Store
 from membership import DAY, DEFAULTS, Denied, Ledger, now
 from telegram_evidence import Interface, PublicRouter
+from tests.mongo_fixture import drop_database, fresh_database
 from workers import backup, deliver, linked
 
 
@@ -23,11 +24,10 @@ class Members(unittest.IsolatedAsyncioTestCase):
         d = tempfile.TemporaryDirectory()
         self.addCleanup(d.cleanup)
         self.root = Path(d.name).resolve()
-        self.l = l = Ledger(self.root)
-        self.addCleanup(l.db.close)
-        self.db = self.root / "telegram.db"
-        self.store = Store(self.db, self.root / "evidence")
-        self.addCleanup(self.store.conn.close)
+        self.mongo_client, self.mongo_db = fresh_database()
+        self.addCleanup(drop_database, self.mongo_client, self.mongo_db)
+        self.l = l = Ledger(self.mongo_db)
+        self.store = Store(self.mongo_db, "main", self.root / "evidence")
         self.router = PublicRouter(Interface(self.store, 42, UTC), self.root / "users", UTC)
         self.addCleanup(self.router.close)
         self.s = self.router.connect(l)
@@ -80,14 +80,14 @@ class Members(unittest.IsolatedAsyncioTestCase):
         await self.tap("ops:support")
         await self.tap("ops:reply:1")
         await self.send("Received.")
-        self.assertEqual(self.l.sql("SELECT answer FROM tickets").fetchone()[0], "Received.")
+        self.assertEqual(self.l.tickets_c.find_one({})["answer"], "Received.")
         await self.tap("admin")
         await self.tap("ops:broadcast")
         await self.send("Release news")
-        self.assertEqual(self.l.sql("SELECT count(*) FROM queue").fetchone()[0], 1)
+        self.assertEqual(self.l.queue_c.count_documents({}), 1)
         await self.tap("ops:send")
         self.assertEqual(
-            self.l.sql("SELECT body FROM queue WHERE kind='news'").fetchone()[0], "Release news"
+            self.l.queue_c.find_one({"kind": "news"})["body"], "Release news"
         )
         await self.tap("admin")
         await self.tap("ops:users")
@@ -164,38 +164,43 @@ class Members(unittest.IsolatedAsyncioTestCase):
         self.l.coupon("DEMO", "Pro", 5, 1, 7)
 
         def use(uid):
-            l = Ledger(self.root)
+            l = Ledger(self.mongo_db)
             try:
                 l.redeem(uid, "DEMO")
                 return 1
             except Denied:
                 return 0
-            finally:
-                l.db.close()
 
         with ThreadPoolExecutor(2) as pool:
             self.assertEqual(sum(pool.map(use, [42, 43])), 1)
-        self.assertEqual(self.l.sql("SELECT remaining FROM coupons").fetchone()[0], 0)
+        self.assertEqual(self.l.coupons_c.find_one({})["remaining"], 0)
 
     async def test_priority_retry_reminder(self):
         self.l.grant(43, "Premium", 1, "test")
         self.l.enqueue(42, "normal")
         self.l.reminders()
         self.l.reminders()
-        self.assertEqual(self.l.sql("SELECT count(*) FROM queue").fetchone()[0], 2)
+        self.assertEqual(self.l.queue_c.count_documents({}), 2)
         self.ctx.bot.send_message.side_effect = TimeoutError
         await deliver(self.l, self.ctx.bot, 42)
         self.assertEqual(self.ctx.bot.send_message.await_args.kwargs["chat_id"], 43)
-        self.assertEqual(self.l.sql("SELECT attempts FROM queue WHERE uid=43").fetchone()[0], 1)
+        self.assertEqual(self.l.queue_c.find_one({"uid": 43})["attempts"], 1)
 
     def test_backup_and_configuration(self):
         self.l.configure("Basic", [7, *DEFAULTS[0][1:]])
         with self.assertRaises(Denied):
             self.l.configure("Basic", [7, *DEFAULTS[0][1:-1], 1])
-        backup(self.root, self.store.root, self.db)
-        restored = Ledger(next((self.root / "backups").glob("daily-*")))
-        try:
-            self.assertEqual(restored.access(43)["targets"], 7)
-            self.assertTrue((restored.folder / "users/43/telegram.db").exists())
-        finally:
-            restored.db.close()
+        backup(self.root, self.store.root, self.mongo_db)
+        snapshot = next((self.root / "backups").glob("daily-*"))
+        import io
+        import zipfile
+
+        with zipfile.ZipFile(io.BytesIO((snapshot / "mongodb.zip").read_bytes())) as archive:
+            self.assertIsNone(archive.testzip())
+            members = b"".join(
+                archive.read(name)
+                for name in archive.namelist()
+                if name.endswith("/members.jsonl")
+            )
+        self.assertIn(b'"_id": 43', members)
+        self.assertEqual(self.l.access(43)["targets"], 7)

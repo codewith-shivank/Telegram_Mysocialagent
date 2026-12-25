@@ -57,9 +57,7 @@ class InstagramMonitor:
         )
 
     def status(self):
-        return self.store.conn.execute(
-            "SELECT next_due,failures,last_result,last_checked FROM instagram_check_state WHERE id=1"
-        ).fetchone()
+        return self.store.ig_state()
 
     async def check(self):
         if not self.enabled or not self.token:
@@ -127,21 +125,15 @@ class InstagramMonitor:
             except (httpx.HTTPError, ValueError, TypeError):
                 failures = min(failures + 1, 7)
                 delay = min(86400, max(self.interval, 900 * (2**failures)))
-                with self.store.conn as c:
-                    c.execute(
-                        "UPDATE instagram_check_state SET next_due=?,failures=?,last_result='UNKNOWN',last_checked=? WHERE id=1",
-                        (
-                            (current + timedelta(seconds=delay)).isoformat(),
-                            failures,
-                            current.isoformat(),
-                        ),
-                    )
+                self.store.ig_set_state(
+                    next_due=(current + timedelta(seconds=delay)).isoformat(),
+                    failures=failures,
+                    last_result="UNKNOWN",
+                    last_checked=current.isoformat(),
+                )
                 return "UNKNOWN", None
             self.diagnostic = ""
-            previous = self.store.conn.execute(
-                "SELECT username,followers,following,posts,biography FROM instagram_snapshots WHERE account_id=? ORDER BY id DESC LIMIT 1",
-                (str(data["id"]),),
-            ).fetchone()
+            previous = self.store.ig_latest_snapshot(str(data["id"]))
             snapshot = (
                 data["username"],
                 data.get("followers_count"),
@@ -149,18 +141,15 @@ class InstagramMonitor:
                 data.get("media_count"),
                 data.get("biography"),
             )
-            with self.store.conn as c:
-                c.execute(
-                    "INSERT INTO instagram_snapshots(observed,account_id,username,followers,following,posts,biography) VALUES(?,?,?,?,?,?,?)",
-                    (current.isoformat(), str(data["id"]), *snapshot),
-                )
-                c.execute(
-                    "UPDATE instagram_check_state SET next_due=?,failures=0,last_result='OK',last_checked=? WHERE id=1",
-                    (
-                        (current + timedelta(seconds=self.interval)).isoformat(),
-                        current.isoformat(),
-                    ),
-                )
+            self.store.ig_add_snapshot(
+                current.isoformat(), str(data["id"]), *snapshot
+            )
+            self.store.ig_set_state(
+                next_due=(current + timedelta(seconds=self.interval)).isoformat(),
+                failures=0,
+                last_result="OK",
+                last_checked=current.isoformat(),
+            )
             changes = []
             if previous:
                 for label, before, after in zip(
@@ -180,9 +169,7 @@ class InstagramMonitor:
         if not self.token:
             return "Official API monitoring needs a locally configured Instagram API access token. Never send it in Telegram."
         due, _, result, checked = self.status()
-        row = self.store.conn.execute(
-            "SELECT observed,username,followers,following,posts FROM instagram_snapshots ORDER BY id DESC LIMIT 1"
-        ).fetchone()
+        row = self.store.ig_summary()
         lines = [
             "Official API — linked professional account only",
             f"Last check: {result or 'not yet checked'} · {checked or 'never'}",
@@ -202,7 +189,7 @@ class InstagramMonitor:
         while True:
             result, payload = await self.check()
             if ledger and result in ("OK", "UNKNOWN"):
-                ledger.sql("UPDATE members SET checks=checks+1 WHERE uid=?", (admin,))
+                ledger.increment_checks(admin)
                 if result == "UNKNOWN":
                     ledger.event("owner_instagram_unavailable", admin)
             if (

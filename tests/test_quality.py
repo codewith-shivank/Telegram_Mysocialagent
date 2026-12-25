@@ -17,8 +17,9 @@ from portal import create_app
 from providers import SimulatedProvider
 from telegram_evidence import Interface
 from tenants import TenantManager
+from tests.mongo_fixture import drop_database, fresh_database
 from watches import add_watch, parse_target
-from workers import scan
+from workers import scan, scan_workspace_watches
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -40,8 +41,9 @@ class TypingFeedback(unittest.IsolatedAsyncioTestCase):
     async def test_router_typing_is_best_effort(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
-            interface = Interface(Store(root / "telegram.db", root / "evidence"), 42, None)
-            self.addCleanup(interface.store.conn.close)
+            mongo_client, mongo_db = fresh_database()
+            self.addCleanup(drop_database, mongo_client, mongo_db)
+            interface = Interface(Store(mongo_db, "main", root / "evidence"), 42, None)
             ctx = NS(bot=AsyncMock())
             await interface.typing(ctx, 99)
             ctx.bot.send_chat_action.assert_awaited_once_with(
@@ -68,8 +70,9 @@ class FeatureGateRegressions(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.d = tempfile.TemporaryDirectory()
         self.addCleanup(self.d.cleanup)
-        self.l = Ledger(Path(self.d.name) / "sandbox")
-        self.addCleanup(self.l.db.close)
+        self.mongo_client, self.mongo_db = fresh_database()
+        self.addCleanup(drop_database, self.mongo_client, self.mongo_db)
+        self.l = Ledger(self.mongo_db)
         self.l.register(43)
         self.l.register(44)
 
@@ -83,59 +86,52 @@ class FeatureGateRegressions(unittest.IsolatedAsyncioTestCase):
             # A fresh invoice stays pending; a stale one expires without a webhook.
             b.crypto_expire()
             self.assertEqual(b.order(ref)["status"], "pending")
-            self.l.sql(
-                "UPDATE crypto_invoices SET expires_at=? WHERE ref=?", (now() - 1, ref)
-            )
+            b.crypto_c.update_one({"ref": ref}, {"$set": {"expires_at": now() - 1}})
             b.crypto_expire()
             self.assertEqual(b.order(ref)["status"], "expired")
 
     async def test_scan_skips_blocked_linked_instagram_accounts(self):
-        self.l.sql("UPDATE members SET blocked=1 WHERE uid=44")
+        self.l.update_member(44, blocked=1)
         env = {"IG_ACCOUNT_43": "111", "IG_TOKEN_43": "tok", "IG_ACCOUNT_44": "222",
                "IG_TOKEN_44": "tok", "TESTER_IDS": "43,44"}
         monitor = NS(check=AsyncMock(return_value=("OK", [("u", 1, 1, 1, ""), []])))
         with patch.dict("os.environ", env, clear=True), patch("workers.linked", return_value=monitor):
             await scan(self.l, 42)
-        self.assertEqual(self.l.sql("SELECT checks FROM members WHERE uid=43").fetchone()[0], 1)
-        self.assertEqual(self.l.sql("SELECT checks FROM members WHERE uid=44").fetchone()[0], 0)
+        self.assertEqual(self.l.member(43)["checks"], 1)
+        self.assertEqual(self.l.member(44)["checks"], 0)
 
     async def test_scan_isolates_broken_owner_and_member_workspaces(self):
-        # A corrupt owner DB must not abort member scans or the scheduler
-        # heartbeat; failures are recorded per workspace instead.
+        # A broken owner workspace must not abort member scans or the
+        # scheduler heartbeat; failures are recorded per workspace instead.
+        # (MongoDB equivalent of the old corrupt-SQLite-file setup: the
+        # owner workspace scan and member 44's scan raise, while member
+        # 43's due watch checks normally.)
         root = Path(self.d.name)
-        broken_owner = root / "broken-owner" / "telegram.db"
-        broken_owner.parent.mkdir(parents=True)
-        broken_owner.write_bytes(b"not a sqlite database")
-        # Member 44 has a corrupt workspace DB; member 43 has a due watch.
-        broken_member = self.l.folder / "users" / "44" / "telegram.db"
-        broken_member.parent.mkdir(parents=True)
-        broken_member.write_bytes(b"not a sqlite database")
         self.l.apply_reference_quota_profile()
-        store43 = Store(
-            self.l.folder / "users" / "43" / "telegram.db",
-            self.l.folder / "users" / "43" / "evidence",
-        )
-        self.addCleanup(store43.conn.close)
-        add_watch(store43.conn, parse_target("https://example.com/page"), 900, now_ts=1000)
-        with patch.dict("os.environ", {"TESTER_IDS": "43,44"}, clear=True):
+        add_watch(self.mongo_db, "user:43", parse_target("https://example.com/page"), 900, now_ts=1000)
+        add_watch(self.mongo_db, "user:44", parse_target("https://example.org/page2"), 900, now_ts=1000)
+
+        async def flaky_scan(l_, uid, store, **kwargs):
+            if uid in (42, 44):
+                raise ValueError("corrupt workspace")
+            return await scan_workspace_watches(l_, uid, store, **kwargs)
+
+        with patch.dict("os.environ", {"TESTER_IDS": "43,44"}, clear=True), \
+            patch("workers.scan_workspace_watches", side_effect=flaky_scan):
             await scan(
                 self.l,
                 42,
                 simulator=SimulatedProvider(),
                 now_fn=lambda: 2000,
-                owner_db=broken_owner,
+                owner_db=self.mongo_db,
                 owner_evidence=root / "broken-owner" / "evidence",
             )
         # Member 43's due watch was checked despite both broken workspaces...
-        self.assertEqual(self.l.sql("SELECT checks FROM members WHERE uid=43").fetchone()[0], 1)
+        self.assertEqual(self.l.member(43)["checks"], 1)
         # ...the scheduler heartbeat was still refreshed...
-        self.assertIsNotNone(
-            self.l.sql("SELECT at FROM health WHERE name='scheduler'").fetchone()
-        )
+        self.assertIsNotNone(self.l.health_at("scheduler"))
         # ...and each failure was recorded per workspace, not fatal.
-        failures = self.l.sql(
-            "SELECT count(*) FROM events WHERE category='scan_failed'"
-        ).fetchone()[0]
+        failures = self.l.events_c.count_documents({"category": "scan_failed"})
         self.assertEqual(failures, 2)
 
     async def test_tenant_poller_release_allows_reacquire(self):

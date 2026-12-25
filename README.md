@@ -185,7 +185,8 @@ Core bot settings:
 | --- | --- |
 | `TELEGRAM_BOT_TOKEN` | Main bot token |
 | `TELEGRAM_ADMIN_ID` | Numeric owner Telegram ID |
-| `TELEGRAM_DATABASE_PATH` | Owner's evidence database. A separate `members.db` in the same directory stores membership and billing data. |
+| `MONGODB_URI` | MongoDB connection URI (only application database; never commit a real value). |
+| `MONGODB_DB` | MongoDB database name (default `mysocialagent`). Test mode requires a name containing `sandbox`. |
 | `EVIDENCE_DIRECTORY` | Private evidence storage path |
 | `BOT_TIMEZONE` | Display and schedule timezone |
 | `TESTER_IDS` | Comma-separated tester IDs for private testing |
@@ -195,7 +196,7 @@ Case exports are sent directly to Telegram. The current export handlers do not r
 
 Owner monitoring uses `INSTAGRAM_MONITOR_ENABLED`, `INSTAGRAM_ACCESS_TOKEN`, `INSTAGRAM_FACEBOOK_IG_ID`, `INSTAGRAM_API_VERSION` and `INSTAGRAM_MONITOR_INTERVAL_SECONDS`. Member monitoring uses `IG_ACCOUNT_<Telegram user ID>` and `IG_TOKEN_<Telegram user ID>`. WhatsApp uses `WHATSAPP_TOKEN`, `WHATSAPP_PHONE_ID`, `WHATSAPP_TEMPLATE`, `WHATSAPP_LANGUAGE` and `WHATSAPP_TO_<Telegram user ID>`. See the [operations guide](docs/OPERATIONS.md) for setup.
 
-Payment settings include `PAYMENTS_MODE`, `STARS_ENABLED`, `RAZORPAY_ENABLED`, Razorpay credentials and webhook secret, plus pricing, test, and live approval gates. Keep the mode `off` unless a separately configured test or live deployment is intended. Test mode requires an isolated database and evidence path under the sandbox directory; it also requires a dedicated Telegram test bot. Follow [docs/OPERATIONS.md](docs/OPERATIONS.md) and [docs/LAUNCH.md](docs/LAUNCH.md), not production credentials copied into a test setup.
+Payment settings include `PAYMENTS_MODE`, `STARS_ENABLED`, `RAZORPAY_ENABLED`, Razorpay credentials and webhook secret, plus pricing, test, and live approval gates. Keep the mode `off` unless a separately configured test or live deployment is intended. Test mode requires an isolated sandbox MongoDB database (a `MONGODB_DB` name containing `sandbox`), a sandbox evidence path, and a dedicated Telegram test bot. Follow [docs/OPERATIONS.md](docs/OPERATIONS.md) and [docs/LAUNCH.md](docs/LAUNCH.md), not production credentials copied into a test setup.
 
 ## Data, privacy, and security
 

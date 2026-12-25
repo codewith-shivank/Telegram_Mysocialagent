@@ -179,7 +179,7 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
           <div class="grid grid-cols-[1fr_auto] gap-gutter-sm">
             <div class="flex flex-col gap-gutter-xs">
               <label for="env-db" data-design-text-token="label-sm" class="font-mono text-label-sm text-dark-on-surface-variant">DATABASE_URL</label>
-              <input id="env-db" type="text" value="sqlite:///northstar.db" oninput="syncEnv()" class="w-full rounded bg-card-obsidian border border-card-border px-gutter-md py-gutter-xs font-mono text-label-sm text-dark-on-surface focus:border-dark-primary focus:ring-1 focus:ring-dark-primary">
+              <input id="env-db" type="text" value="mongodb://localhost:27017" oninput="syncEnv()" class="w-full rounded bg-card-obsidian border border-card-border px-gutter-md py-gutter-xs font-mono text-label-sm text-dark-on-surface focus:border-dark-primary focus:ring-1 focus:ring-dark-primary">
             </div>
             <div class="flex flex-col gap-gutter-xs w-24">
               <label for="env-interval" data-design-text-token="label-sm" class="font-mono text-label-sm text-dark-on-surface-variant">INTERVAL_S</label>
@@ -199,7 +199,7 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
           <span data-design-text-token="label-sm" class="font-mono text-label-sm text-dark-on-surface-variant">─── GENERATED .ENV PREVIEW ───</span>
           <pre id="env-preview" class="rounded bg-card-obsidian border border-card-border p-gutter-sm font-mono text-label-sm text-dark-on-surface-variant whitespace-pre-wrap leading-relaxed">BOT_TOKEN=
 OWNER_ID=2076674032
-DATABASE_URL=sqlite:///northstar.db
+DATABASE_URL=mongodb://localhost:27017
 CHECK_INTERVAL_SEC=30</pre>
         </div>
 

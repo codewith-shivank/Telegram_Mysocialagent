@@ -1,0 +1,5 @@
+# Development/test-only dependencies. Production uses requirements-telegram.txt.
+# Tests run against an isolated mongomock database, or against a real MongoDB
+# named by MONGODB_URI with a dedicated throwaway test database when mongomock
+# is not installed.
+mongomock==4.3.0

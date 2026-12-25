@@ -5,16 +5,27 @@ permissions:
 jobs:
   verify:
     runs-on: ubuntu-latest
+    services:
+      mongo:
+        image: mongo:7
+        ports:
+          - 27017:27017
+        options: >-
+          --health-cmd "mongosh --quiet --eval 'db.runCommand({ping: 1}).ok'"
+          --health-interval 10s --health-timeout 5s --health-retries 5
+    env:
+      MONGODB_URI: mongodb://127.0.0.1:27017
+      MONGODB_DB: mysocialagent_sandbox_ci
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.14'
       - run: sudo apt-get update && sudo apt-get install -y fonts-dejavu-core
-      - run: python -m pip install -r requirements-telegram.txt && python -m pip check
+      - run: python -m pip install -r requirements-telegram.txt -r requirements-dev.txt && python -m pip check
       - run: python -m unittest discover -s tests -v
       - run: docker build -t msa:checked .
-      - run: docker run --rm msa:checked python telegram_evidence.py --init
+      - run: docker run --rm --network host -e MONGODB_URI=mongodb://127.0.0.1:27017 -e MONGODB_DB=mysocialagent_sandbox_ci msa:checked python telegram_evidence.py --init
       - if: github.event_name == 'workflow_dispatch'
         run: docker save msa:checked | gzip > msa-image.tar.gz
       - if: github.event_name == 'workflow_dispatch'

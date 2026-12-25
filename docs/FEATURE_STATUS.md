@@ -1,8 +1,8 @@
 # MySocialAgent Feature Status
 
-Tracks every command and requirement from the MySocialAgent feature comparison against the local stack (`Python`, `python-telegram-bot`, `asyncio`, `SQLite`, `Starlette`). Updated as implementation and verification progress.
+Tracks every command and requirement from the MySocialAgent feature comparison against the local stack (`Python`, `python-telegram-bot`, `asyncio`, `MongoDB`, `Starlette`). Updated as implementation and verification progress.
 
-Legend: **Local** (runs locally against SQLite/Telegram), **Simulated** (deterministic sandbox/simulator), **Provider-verified** (verified against live external API), **Unavailable** (requires external credentials/approval not yet configured).
+Legend: **Local** (runs locally against MongoDB/Telegram), **Simulated** (deterministic sandbox/simulator), **Provider-verified** (verified against live external API), **Unavailable** (requires external credentials/approval not yet configured).
 
 | Area / Command | Starting behavior | Implementation location | Verification evidence | Classification | Remaining dependency |
 | --- | --- | --- | --- | --- | --- |

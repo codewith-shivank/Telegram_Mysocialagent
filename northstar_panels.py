@@ -1,6 +1,5 @@
 """Native Telegram counterparts of the MySocialAgent panels, localization, and command guide."""
 
-import json
 import os
 import re
 import sys
@@ -29,11 +28,12 @@ from commands import (
 )
 from i18n import LANGUAGES, normalize_lang, t
 from northstar_cards import AMBER, BLUE, GREEN, INK, RED, Card
-from watches import watch_counts
+from mongo_db import ping_client
+from watches import latest_watch_activity, watch_counts
 
 TEMPLATE = (
     "TELEGRAM_BOT_TOKEN=\nTELEGRAM_ADMIN_ID=\n"
-    "TELEGRAM_DATABASE_PATH=private-data/telegram.db\n"
+    "MONGODB_URI=mongodb://localhost:27017\nMONGODB_DB=mysocialagent\n"
     "EVIDENCE_DIRECTORY=private-data/evidence\nBOT_TIMEZONE=Asia/Kolkata"
 )
 
@@ -84,22 +84,13 @@ def keyboard(buttons, stamp, widths):
 class NorthstarPanels:
     def __init__(self, ui):
         self.ui = ui
-        self.conn = ui.store.conn
-        self.conn.execute(
-            "CREATE TABLE IF NOT EXISTS panel_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
-        )
-        self.conn.commit()
         self.events = deque(maxlen=80)
 
     def get(self, key, default):
-        row = self.conn.execute("SELECT value FROM panel_settings WHERE key=?", (key,)).fetchone()
-        return json.loads(row[0]) if row else default
+        return self.ui.store.kv_get(key, default)
 
     def put(self, key, value):
-        with self.conn:
-            self.conn.execute(
-                "INSERT OR REPLACE INTO panel_settings VALUES (?,?)", (key, json.dumps(value))
-            )
+        self.ui.store.kv_set(key, value)
 
     def lang(self):
         if getattr(self.ui, "service", None):
@@ -114,7 +105,7 @@ class NorthstarPanels:
         self.events.append((datetime.now(self.ui.zone).strftime("%H:%M:%S"), level, message))
 
     def check(self):
-        ok = self.conn.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+        ok = ping_client(self.ui.store.db.client)
         self.event("INFO" if ok else "ERR", "Database OK" if ok else "Database check failed")
         self.event(
             "INFO" if self.ui.store.root.is_dir() else "WARN",
@@ -223,11 +214,7 @@ class NorthstarPanels:
         masked = (uid[:4] if len(uid) > 6 else "") + "••••" + uid[-2:]
         since = self.get("first_seen", None)
         if not since:
-            first = self.conn.execute("""
-                SELECT min(t) FROM (SELECT min(created) t FROM cases
-                    UNION ALL SELECT min(observed) FROM monitor_events
-                    UNION ALL SELECT min(created) FROM meta_drafts)
-            """).fetchone()[0]
+            first = self.ui.store.earliest_activity()
             date = (
                 datetime.fromisoformat(first).astimezone(self.ui.zone)
                 if first
@@ -235,15 +222,13 @@ class NorthstarPanels:
             )
             since = date.strftime("%d %b %Y").upper()
             self.put("first_seen", since)
-        manual_counts = dict(self.conn.execute("SELECT status, count(*) FROM monitors GROUP BY status"))
-        wcounts = watch_counts(self.conn)
+        manual_counts = self.ui.store.monitor_counts()
+        wcounts = watch_counts(self.ui.store.db, self.ui.store.tenant)
         live = manual_counts.get("ACTIVE", 0) + wcounts["live"]
         unknown = manual_counts.get("UNKNOWN", 0) + wcounts["unknown"]
         down = manual_counts.get("UNAVAILABLE", 0) + wcounts["down"]
         total = sum(manual_counts.values()) + wcounts["total"]
-        cases, files = self.conn.execute(
-            "SELECT (SELECT count(*) FROM cases), (SELECT count(*) FROM evidence)"
-        ).fetchone()
+        _, cases, files = self.ui.store.counts()
         role = "OWNER" if self.ui.allow_meta else "PRIVATE USER"
         access = "LIFETIME" if self.ui.allow_meta else "PRIVATE CHAT"
         days_left = "∞"
@@ -283,9 +268,7 @@ class NorthstarPanels:
             else:
                 alerts = "Enabled"
         uptime = int(time.monotonic() - self.ui.started)
-        latest_watch = self.conn.execute(
-            "SELECT interval_sec, latency_ms, last_attempt FROM watches WHERE removed=0 ORDER BY last_attempt DESC LIMIT 1"
-        ).fetchone()
+        latest_watch = latest_watch_activity(self.ui.store.db, self.ui.store.tenant)
         measured_ms = api_ms if api_ms is not None else (latest_watch[1] if latest_watch else None)
         latency = f" · {measured_ms} ms" if measured_ms is not None else ""
         cycle = f"{latest_watch[0]}s" if latest_watch and latest_watch[0] == 30 else (
@@ -445,6 +428,7 @@ class NorthstarPanels:
             )
             owner_ok = bool(re.fullmatch(r"[1-9]\d*", os.getenv("TELEGRAM_ADMIN_ID", "")))
             valid = token_ok and owner_ok
+            db_ok = ping_client(self.ui.store.db.client)
             if action == "env:validate":
                 notice = (
                     "✓ Loaded key formats validated." if valid else "Check the invalid keys above."
@@ -453,7 +437,7 @@ class NorthstarPanels:
                 "<b>─── REQUIRED KEYS ───</b>\n"
                 f"{'✅' if token_ok else '❌'} TELEGRAM_BOT_TOKEN · {'Configured' if token_ok else 'Invalid'}\n"
                 f"{'✅' if owner_ok else '❌'} TELEGRAM_ADMIN_ID · {'Configured' if owner_ok else 'Invalid'}\n"
-                "✅ SQLite · Connected\n"
+                f"{'✅' if db_ok else '❌'} MongoDB · {'Connected' if db_ok else 'Unavailable'}\n"
                 "🔒 Long polling · No webhook needed\n\n"
                 f"<b>─── BLANK .ENV TEMPLATE ───</b>\n<pre>{TEMPLATE}</pre>\n"
                 "Checks use loaded settings. Edit .env.telegram locally and restart. Never send credentials in chat."
@@ -550,7 +534,7 @@ class NorthstarPanels:
             await show(
                 f"{t(lang, 'developer_title')}\n\n"
                 "MySocialAgent · Private monitoring & evidence suite\n"
-                f"Stack: Python {sys.version_info.major}.{sys.version_info.minor} · python-telegram-bot · asyncio · SQLite · Starlette\n"
+                f"Stack: Python {sys.version_info.major}.{sys.version_info.minor} · python-telegram-bot · asyncio · MongoDB · Starlette\n"
                 "Mode: Local / Sandbox (no credentials exposed; use Support for contact).",
                 [(t(lang, "btn_support"), "support"), (t(lang, "btn_commands"), "cmd:guide")] + back,
             )

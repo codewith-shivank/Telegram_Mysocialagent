@@ -1,4 +1,9 @@
-"""Isolated Custom Bot & Enterprise multi-tenant registry, branding, sales, and poller locks."""
+"""Isolated Custom Bot & Enterprise multi-tenant registry, branding, sales, and poller locks.
+
+Each tenant gets its own MongoDB database (``<base>__t_<tenant_id>``) holding
+its workspace and ledger collections, so tenant data never mixes with the
+main bot's. Evidence files stay under the tenant's folder on disk.
+"""
 
 import hashlib
 import re
@@ -6,6 +11,7 @@ from pathlib import Path
 
 from evidence_store import Store
 from membership import Denied, Ledger, now
+from mongo_db import tenant_database_name
 
 
 class TenantManager:
@@ -23,16 +29,19 @@ class TenantManager:
             raise Denied("Invalid bot token.")
         return hashlib.sha256(token.encode()).hexdigest()
 
+    def tenant_db(self, tenant_id):
+        return self.l.db.client[tenant_database_name(self.l.db_name, tenant_id)]
+
     def tenant_store(self, tenant_id):
         if not re.fullmatch(r"[a-z0-9_-]{2,32}", tenant_id):
             raise Denied("Invalid tenant ID.")
         root = self.base / tenant_id
-        return Store(root / "telegram.db", root / "evidence")
+        return Store(self.tenant_db(tenant_id), "main", root / "evidence")
 
     def tenant_ledger(self, tenant_id):
         if not re.fullmatch(r"[a-z0-9_-]{2,32}", tenant_id):
             raise Denied("Invalid tenant ID.")
-        return Ledger(self.base / tenant_id)
+        return Ledger(self.tenant_db(tenant_id))
 
     def provision(
         self,
@@ -54,57 +63,64 @@ class TenantManager:
         if not re.fullmatch(r"[A-Za-z0-9_]{5,32}", bot_username):
             raise Denied("Invalid bot username.")
         digest = self.token_digest(token)
-        with self.l.atomic():
-            if self.l.sql(
-                "SELECT 1 FROM tenants WHERE token_digest=? AND tenant_id<>?",
-                (digest, tenant_id),
-            ).fetchone():
-                raise Denied("Bot token is already assigned to another tenant.")
-            self.l.sql(
-                """INSERT INTO tenants
-                   (tenant_id, owner_uid, brand_name, tier_required, enabled, token_digest,
-                    bot_username, recipient_uid, footer, created_at)
-                   VALUES(?,?,?,?,1,?,?,?,?,?)
-                   ON CONFLICT(tenant_id) DO UPDATE SET
-                   brand_name=excluded.brand_name, tier_required=excluded.tier_required,
-                   token_digest=excluded.token_digest, bot_username=excluded.bot_username,
-                   recipient_uid=excluded.recipient_uid, footer=excluded.footer""",
-                (
-                    tenant_id,
-                    int(owner_uid),
-                    brand_name.strip(),
-                    tier_required,
-                    digest,
-                    bot_username,
-                    int(recipient_uid),
-                    footer.strip()[:120],
-                    now(),
-                ),
-            )
+        if self.l.tenants_c.find_one(
+            {"token_digest": digest, "_id": {"$ne": tenant_id}}, {"_id": 1}
+        ):
+            raise Denied("Bot token is already assigned to another tenant.")
+        self.l.tenants_c.update_one(
+            {"_id": tenant_id},
+            {
+                "$set": {
+                    "brand_name": brand_name.strip(),
+                    "tier_required": tier_required,
+                    "token_digest": digest,
+                    "bot_username": bot_username,
+                    "recipient_uid": int(recipient_uid),
+                    "footer": footer.strip()[:120],
+                },
+                "$setOnInsert": {
+                    "_id": tenant_id,
+                    "tenant_id": tenant_id,
+                    "owner_uid": int(owner_uid),
+                    "enabled": 1,
+                    "sales_count": 0,
+                    "sales_amount": 0,
+                    "sales_currency": "USD_CENTS",
+                    "created_at": now(),
+                },
+            },
+            upsert=True,
+        )
         # Initialize isolated tenant storage and ledger
-        store = self.tenant_store(tenant_id)
-        store.conn.close()
-        tl = self.tenant_ledger(tenant_id)
-        tl.register(int(recipient_uid))
-        tl.db.close()
+        self.tenant_store(tenant_id)
+        self.tenant_ledger(tenant_id).register(int(recipient_uid))
         return self.get(tenant_id)
 
     def get(self, tenant_id):
-        row = self.l.sql("SELECT * FROM tenants WHERE tenant_id=?", (tenant_id,)).fetchone()
+        row = self.l.tenants_c.find_one({"_id": tenant_id})
         if not row:
             raise Denied("Unknown tenant.")
-        return row
+        out = dict(row)
+        out.pop("_id", None)
+        return out
 
     def list_tenants(self, owner_uid=None):
+        query = {}
         if owner_uid is not None:
-            return self.l.sql(
-                "SELECT * FROM tenants WHERE owner_uid=? ORDER BY created_at", (owner_uid,)
-            ).fetchall()
-        return self.l.sql("SELECT * FROM tenants ORDER BY created_at").fetchall()
+            query["owner_uid"] = int(owner_uid)
+        rows = self.l.tenants_c.find(query).sort("created_at", 1)
+        result = []
+        for row in rows:
+            out = dict(row)
+            out.pop("_id", None)
+            result.append(out)
+        return result
 
     def set_enabled(self, tenant_id, enabled):
         self.get(tenant_id)
-        self.l.sql("UPDATE tenants SET enabled=? WHERE tenant_id=?", (1 if enabled else 0, tenant_id))
+        self.l.tenants_c.update_one(
+            {"_id": tenant_id}, {"$set": {"enabled": 1 if enabled else 0}}
+        )
         return self.get(tenant_id)
 
     def acquire_poller(self, tenant_id):
@@ -124,9 +140,12 @@ class TenantManager:
         self.get(tenant_id)
         if amount_minor <= 0:
             raise Denied("Invalid sale amount.")
-        self.l.sql(
-            "UPDATE tenants SET sales_count=sales_count+1, sales_amount=sales_amount+?, sales_currency=? WHERE tenant_id=?",
-            (int(amount_minor), currency, tenant_id),
+        self.l.tenants_c.update_one(
+            {"_id": tenant_id},
+            {
+                "$inc": {"sales_count": 1, "sales_amount": int(amount_minor)},
+                "$set": {"sales_currency": currency},
+            },
         )
 
     def sales_report(self, tenant_id=None, owner_uid=None):

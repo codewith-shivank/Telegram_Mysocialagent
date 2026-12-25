@@ -22,7 +22,7 @@ The current branch passes 96 offline tests (`python -m unittest discover -s test
 
 ## Production architecture
 
-Use one Telegram bot worker, one portal process and one reverse proxy on an approved Linux host or a managed Windows service host. Run exactly one poller per bot token. Keep the bot and portal on the same private data volume until the SQLite and queue design is migrated for multi-host use.
+Use one Telegram bot worker, one portal process and one reverse proxy on an approved Linux host or a managed Windows service host. Run exactly one poller per bot token. Keep the bot and portal on the same private data volume until the MongoDB queue design gains worker leases for multi-host use.
 
 The reverse proxy terminates TLS and forwards only to the loopback portal. The bot uses long polling and has no public listener. Secrets come from a secret manager or protected deployment environment. The data volume contains the ledger, member databases, evidence, local backups and no source-controlled credentials.
 
@@ -33,7 +33,7 @@ Required operational components are a process supervisor, daily encrypted backup
 ### Phase 0 — Freeze and inventory
 
 - Stop the current private bot during the release cutover window.
-- Create a protected backup of `private-data` and verify the SQLite databases and attachment hashes.
+- Create a protected backup of `private-data` and verify the MongoDB export and attachment hashes.
 - Record the current commit, Python version, dependency lock state and environment variable names without recording secret values.
 - Remove temporary test directories and resolve the Windows permission issue.
 - Run the full suite in a clean disposable environment and publish the result.
