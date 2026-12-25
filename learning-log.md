@@ -7,3 +7,7 @@
 ## 2026-12-25 - Starting to Share
 - Opened the build-in-public log with `/start`.
 - No project update in this entry.
+
+## 2026-12-25 - Starting Build in Public
+- Started a public log for future build and learning notes.
+- No project details or milestones to report in this entry.
